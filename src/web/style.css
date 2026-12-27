@@ -576,6 +576,12 @@ label {
   border: 1px solid #cce4df;
   border-radius: 8px;
 }
+.review-box .asset-text {
+  max-height: 50vh;
+  overflow: auto;
+  margin: 12px 0;
+  background: white;
+}
 .review-box h3 {
   margin: 0;
 }

@@ -4,6 +4,9 @@ import { mkdirSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   now,
+  decisionTarget,
+  sameTarget,
+  type DecisionTarget,
   type State,
   type Project,
   type Agent,
@@ -20,11 +23,22 @@ import {
 } from "../domain/model.ts";
 
 const id = () => randomUUID();
+export class TargetConflict extends Error {
+  constructor() {
+    super("操作対象が変わりました。現在の状態と成果を再確認してください。");
+  }
+}
+
 export class Store {
   readonly db: DatabaseSync;
   constructor(readonly path: string) {
     mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
+    const version = this.db.prepare("PRAGMA user_version").get()?.user_version;
+    if (version !== 0 && version !== 1) {
+      this.db.close();
+      throw new Error("Unsupported database version: " + version);
+    }
     this.db
       .exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
       CREATE TABLE IF NOT EXISTS records (kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(kind,id));
@@ -192,6 +206,7 @@ export class Store {
         artifactId: null,
         createdAt: now(),
         updatedAt: now(),
+        version: 0,
         outcome: null,
       };
       this.put("mission", m.id, m);
@@ -216,7 +231,7 @@ export class Store {
     };
     return this.put("task", t.id, t);
   }
-  setMission(
+  private setMission(
     m: Mission,
     status: MissionStatusLike,
     extra: Partial<Mission> = {},
@@ -226,33 +241,59 @@ export class Store {
       ...extra,
       status,
       updatedAt: now(),
+      version: (m.version ?? 0) + 1,
     });
   }
-  setIntent(mid: string, intent: Intent) {
+  // Call inside the same BEGIN IMMEDIATE as the transition and decision log.
+  private checkTarget(
+    mid: string,
+    target: DecisionTarget,
+    allowed: DecisionTarget["status"][],
+  ) {
+    const m = this.get<Mission>("mission", mid);
+    const current = decisionTarget(m, {
+      tasks: this.all("task"),
+      executions: this.all("execution"),
+    });
+    if (
+      !current ||
+      !target ||
+      !allowed.includes(current.status) ||
+      !sameTarget(current, target)
+    )
+      throw new TargetConflict();
+    if (current.output && this.asset(current.output).kind !== "report")
+      throw new TargetConflict();
+    return m;
+  }
+  setIntent(mid: string, intent: Intent, target: DecisionTarget) {
     return this.atomic(() => {
-      const m = this.get<Mission>("mission", mid);
-      if (m.status !== "queued")
-        throw new Error("Only queued missions can change scheduling intent");
+      const m = this.checkTarget(mid, target, ["queued"]);
       const result = this.setMission(m, m.status, { intent });
-      this.event("mission.intent", intent, mid);
+      this.event("mission.intent", JSON.stringify({ target, intent }), mid);
       return result;
     });
+  }
+  private runnable(t: Task, m: Mission) {
+    return (
+      t.status === "queued" &&
+      m.status === "queued" &&
+      m.intent === "requested" &&
+      (!t.dependsOn || this.get<Task>("task", t.dependsOn).status === "completed")
+    );
   }
   queued(): Task | undefined {
     return this.all<Task>("task").find((t) => {
       if (t.status !== "queued") return false;
-      const m = this.get<Mission>("mission", t.missionId);
-      return (
-        m.status === "queued" &&
-        m.intent === "requested" &&
-        (!t.dependsOn ||
-          this.get<Task>("task", t.dependsOn).status === "completed")
-      );
+      return this.runnable(t, this.get<Mission>("mission", t.missionId));
     });
   }
-  start(t: Task): Execution {
+  start(candidate: Task): Execution {
     return this.atomic(() => {
+      const t = this.get<Task>("task", candidate.id);
       const m = this.get<Mission>("mission", t.missionId);
+      if (candidate.missionId !== m.id || !this.runnable(t, m))
+        throw new TargetConflict();
       this.setMission(m, "running");
       this.put("task", t.id, { ...t, status: "running" });
       const e: Execution = {
@@ -269,10 +310,24 @@ export class Store {
       return e;
     });
   }
+  private running(e: Execution) {
+    const execution = this.get<Execution>("execution", e.id);
+    const m = this.get<Mission>("mission", execution.missionId);
+    const t = this.get<Task>("task", execution.taskId);
+    if (
+      execution.status !== "running" ||
+      m.status !== "running" ||
+      t.status !== "running" ||
+      e.missionId !== m.id ||
+      e.taskId !== t.id ||
+      t.missionId !== m.id
+    )
+      throw new TargetConflict();
+    return { m, t };
+  }
   success(e: Execution, report: string) {
     return this.atomic(() => {
-      const m = this.get<Mission>("mission", e.missionId);
-      const t = this.get<Task>("task", e.taskId);
+      const { m, t } = this.running(e);
       const ref = this.addAsset(
         m.title + " — 成果案",
         "report",
@@ -296,8 +351,7 @@ export class Store {
     status: "failed" | "cancelled" | "interrupted" = "failed",
   ) {
     return this.atomic(() => {
-      const t = this.get<Task>("task", e.taskId);
-      const m = this.get<Mission>("mission", e.missionId);
+      const { m, t } = this.running(e);
       this.put<Execution>("execution", e.id, {
         ...e,
         status,
@@ -322,51 +376,66 @@ export class Store {
         "interrupted",
       );
   }
-  retry(mid: string) {
+  recordInterrupt(mid: string, target: DecisionTarget) {
     return this.atomic(() => {
-      const m = this.get<Mission>("mission", mid);
-      if (m.status !== "blocked") throw new Error("Mission is not blocked");
-      const t = this.all<Task>("task")
-        .filter((t) => t.missionId === mid)
-        .at(-1);
-      if (!t) throw new Error("Task not found");
-      this.put("task", t.id, { ...t, status: "queued" });
-      this.setMission(m, "queued", { intent: "requested", outcome: null });
-      this.event("mission.retry", "明示的な再試行", mid);
+      this.checkTarget(mid, target, ["running"]);
+      this.event(
+        "mission.interrupt",
+        JSON.stringify({ target }),
+        mid,
+        target.executionId,
+      );
     });
   }
-  revise(mid: string, instruction: string) {
+  retry(mid: string, target: DecisionTarget) {
     return this.atomic(() => {
-      const m = this.get<Mission>("mission", mid);
-      if (m.status !== "review")
-        throw new Error("Mission is not waiting for review");
-      const t = this.all<Task>("task")
-        .filter((t) => t.missionId === mid)
-        .at(-1);
-      if (!t) throw new Error("Task not found");
-      this.addTask(mid, instruction, t.id);
+      const m = this.checkTarget(mid, target, ["blocked"]);
+      const t = this.get<Task>("task", target.taskId);
+      this.put("task", t.id, { ...t, status: "queued" });
+      this.setMission(m, "queued", { intent: "requested", outcome: null });
+      this.event(
+        "mission.retry",
+        JSON.stringify({ target }),
+        mid,
+        target.executionId,
+      );
+    });
+  }
+  revise(mid: string, instruction: string, target: DecisionTarget) {
+    return this.atomic(() => {
+      const m = this.checkTarget(mid, target, ["review"]);
+      this.addTask(mid, instruction, target.taskId);
       this.setMission(m, "queued", { intent: "requested" });
-      this.event("mission.revision_requested", instruction, mid);
+      this.event(
+        "mission.revision_requested",
+        JSON.stringify({ target, instruction }),
+        mid,
+        target.executionId,
+      );
     });
   }
   finalize(
     mid: string,
     outcome: "accepted" | "rejected" | "cancelled",
     feedback: string,
+    target: DecisionTarget,
   ) {
     return this.atomic(() => {
-      const m = this.get<Mission>("mission", mid);
-      if (m.artifactId) throw new Error("Artifact is already final");
-      if (outcome !== "cancelled" && m.status !== "review")
-        throw new Error("Mission is not waiting for review");
-      if (m.status === "running")
-        throw new Error("Stop running execution first");
-      if (outcome === "cancelled")
-        for (const t of this.all<Task>("task").filter(
-          (t) => t.missionId === mid && t.status === "queued",
-        ))
-          this.put("task", t.id, { ...t, status: "cancelled" });
-      this.event("mission." + outcome, feedback || outcome, mid);
+      const m = this.checkTarget(
+        mid,
+        target,
+        outcome === "cancelled" ? ["queued", "blocked", "review"] : ["review"],
+      );
+      if (m.status === "queued") {
+        const t = this.get<Task>("task", target.taskId);
+        this.put("task", t.id, { ...t, status: "cancelled" });
+      }
+      this.event(
+        "mission." + outcome,
+        JSON.stringify({ target, feedback }),
+        mid,
+        target.executionId,
+      );
       const logRef = this.addAsset(
         m.title + " — 活動ログ",
         "log",
@@ -398,6 +467,7 @@ export class Store {
         id: id(),
         missionId: mid,
         refs,
+        decisionTarget: target,
         createdAt: now(),
         outcome,
       };

@@ -1,7 +1,8 @@
-import { Store } from "./store.ts";
+import { Store, TargetConflict } from "./store.ts";
 import type { Harness } from "./harness.ts";
 import type {
   Agent,
+  DecisionTarget,
   Mission,
   Task,
   Memory,
@@ -83,15 +84,14 @@ export class Engine {
     });
     this.active = { execution, controller, promise };
   }
-  interrupt(mid: string) {
-    if (this.active?.execution.missionId !== mid)
-      throw new Error("Mission is not running");
-    this.store.event(
-      "mission.interrupt",
-      "中断指示を受理",
-      mid,
-      this.active.execution.id,
-    );
+  interrupt(mid: string, target: DecisionTarget) {
+    if (
+      this.active?.execution.missionId !== mid ||
+      this.active.execution.id !== target.executionId ||
+      this.active.controller.signal.aborted
+    )
+      throw new TargetConflict();
+    this.store.recordInterrupt(mid, target);
     this.active.controller.abort();
   }
   async drain() {

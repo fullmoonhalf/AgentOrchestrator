@@ -41,6 +41,8 @@ export interface Mission {
   artifactId: string | null;
   createdAt: string;
   updatedAt: string;
+  /** Pre-versioned missions start at zero on read. */
+  version?: number;
   outcome: string | null;
 }
 export interface Task {
@@ -75,6 +77,15 @@ export interface Artifact {
   refs: AssetRef[];
   createdAt: string;
   outcome: string;
+  /** Absent on historical artifacts. Never infer acceptance from refs. */
+  decisionTarget?: DecisionTarget;
+}
+export interface DecisionTarget {
+  status: "queued" | "running" | "blocked" | "review";
+  version: number;
+  taskId: string;
+  executionId: string | null;
+  output: AssetRef | null;
 }
 export interface Product {
   id: string;
@@ -111,3 +122,46 @@ export interface State {
   events: Activity[];
 }
 export const now = () => new Date().toISOString();
+
+// Bootstrap appends tasks and attempts in creation order, including in v1 DBs.
+// A retry reuses the task. Only its current attempt can be acted upon.
+export function decisionTarget(
+  m: Mission,
+  state: Pick<State, "tasks" | "executions">,
+): DecisionTarget | null {
+  const t = state.tasks.findLast((t) => t.missionId === m.id);
+  if (!t || m.artifactId) return null;
+  const base = { taskId: t.id, version: m.version ?? 0 };
+  if (m.status === "queued" && t.status === "queued")
+    return { ...base, status: m.status, executionId: null, output: null };
+  const e = state.executions.findLast((e) => e.missionId === m.id);
+  if (!e || e.taskId !== t.id) return null;
+  if (
+    (m.status === "review" &&
+      t.status === "completed" &&
+      t.output &&
+      e.status === "completed") ||
+    (m.status === "running" &&
+      t.status === "running" &&
+      e.status === "running") ||
+    (m.status === "blocked" &&
+      (t.status === "failed" || t.status === "cancelled") &&
+      ["failed", "cancelled", "interrupted"].includes(e.status))
+  )
+    return { ...base, status: m.status, executionId: e.id, output: t.output };
+  return null;
+}
+
+export function sameTarget(a: DecisionTarget, b: DecisionTarget): boolean {
+  return (
+    a.status === b.status &&
+    a.version === b.version &&
+    a.taskId === b.taskId &&
+    a.executionId === b.executionId &&
+    (a.output === b.output ||
+      (a.output != null &&
+        b.output != null &&
+        a.output.assetId === b.output.assetId &&
+        a.output.revision === b.output.revision))
+  );
+}

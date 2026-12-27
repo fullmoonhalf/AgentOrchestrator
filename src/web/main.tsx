@@ -1,4 +1,4 @@
-import React, { useEffect, useState, type FormEvent } from "react";
+import React, { useEffect, useRef, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Activity,
@@ -17,16 +17,15 @@ import {
   Network,
   Plus,
   Power,
-  RefreshCcw,
   Save,
   Settings,
-  Square,
   Target,
   Users,
   Wallet,
   X,
 } from "lucide-react";
 import type { State, Mission, AssetRef, Intent } from "../domain/model.ts";
+import { DecisionControls } from "./DecisionControls.tsx";
 import "./style.css";
 
 type Runtime = {
@@ -102,6 +101,12 @@ type Tab = (typeof tabs)[number][0];
 function Pill({ label }: { label: string }) {
   return <span className={"pill " + label}>{labels[label] || label}</span>;
 }
+function decisionLabel(artifact: State["artifacts"][number], ref: AssetRef) {
+  const output = artifact.decisionTarget?.output;
+  return output?.assetId === ref.assetId && output.revision === ref.revision
+    ? " · " + labels[artifact.outcome]
+    : "";
+}
 function App() {
   const [s, setS] = useState<Snapshot>(empty),
     [tab, setTab] = useState<Tab>("Overview"),
@@ -110,17 +115,22 @@ function App() {
     [notice, setNotice] = useState(""),
     [connected, setConnected] = useState(false),
     [busy, setBusy] = useState(false),
-    [feedback, setFeedback] = useState(""),
     [mLogs, setMLogs] = useState<State["events"]>([]),
     [asset, setAsset] = useState<AssetRef | null>(null),
     [detailTab, setDetailTab] = useState<"summary" | "logs">("summary"),
     [intentFilter, setIntentFilter] = useState<string>("all");
+  // A late poll must not undo a newer snapshot or remount a review form.
+  const polls = useRef({ sent: 0, applied: 0 });
   const load = async () => {
+    const request = ++polls.current.sent;
     try {
-      setS(await req("/state"));
+      const next = await req("/state");
+      if (request < polls.current.applied) return;
+      polls.current.applied = request;
+      setS(next);
       setConnected(true);
     } catch {
-      setConnected(false);
+      if (request > polls.current.applied) setConnected(false);
     }
   };
   useEffect(() => {
@@ -129,7 +139,6 @@ function App() {
     return () => clearInterval(t);
   }, []);
   useEffect(() => {
-    setFeedback("");
     setDetailTab("summary");
     setMLogs([]);
   }, [selected]);
@@ -166,6 +175,7 @@ function App() {
     }
   };
   const mission = s.missions.find((m) => m.id === selected),
+    artifact = s.artifacts.find((a) => a.id === mission?.artifactId),
     project = (id: string) => s.projects.find((p) => p.id === id),
     agent = (id: string) => s.agents.find((a) => a.id === id),
     findAsset = (r: AssetRef) =>
@@ -455,212 +465,84 @@ function App() {
                         活動ログ
                       </button>
                     </div>
-                    {detailTab === "summary" ? (
-                      <>
-                        <div className="field-view">
-                          <label>Objective</label>
-                          <p>{mission.objective}</p>
-                        </div>
-                        <div className="field-view">
-                          <label>Current → Desired</label>
-                          <p>
-                            {mission.currentState || "未指定"} →{" "}
-                            {mission.desiredState || mission.objective}
-                          </p>
-                        </div>
-                        <div className="field-view">
-                          <label>Workflow requirements</label>
-                          <p>{mission.workflow || "未指定"}</p>
-                        </div>
-                        <h3>Task graph</h3>
-                        <div className="task-stack">
-                          {s.tasks
-                            .filter((t) => t.missionId === mission.id)
-                            .map((t, i) => (
-                              <React.Fragment key={t.id}>
-                                {i > 0 && <div className="connector" />}
-                                <div className={"task " + t.status}>
-                                  <span className="task-dot" />
-                                  <div>
-                                    <b>{t.objective}</b>
-                                    <small>
-                                      {labels[t.status] || t.status}
-                                    </small>
-                                  </div>
-                                  {t.output && (
-                                    <button
-                                      className="link"
-                                      onClick={() => setAsset(t.output)}
-                                    >
-                                      成果案 <ArrowRight size={14} />
-                                    </button>
-                                  )}
+                    <div hidden={detailTab !== "summary"}>
+                      <div className="field-view">
+                        <label>Objective</label>
+                        <p>{mission.objective}</p>
+                      </div>
+                      <div className="field-view">
+                        <label>Current → Desired</label>
+                        <p>
+                          {mission.currentState || "未指定"} →{" "}
+                          {mission.desiredState || mission.objective}
+                        </p>
+                      </div>
+                      <div className="field-view">
+                        <label>Workflow requirements</label>
+                        <p>{mission.workflow || "未指定"}</p>
+                      </div>
+                      <h3>Task graph</h3>
+                      <div className="task-stack">
+                        {s.tasks
+                          .filter((t) => t.missionId === mission.id)
+                          .map((t, i) => (
+                            <React.Fragment key={t.id}>
+                              {i > 0 && <div className="connector" />}
+                              <div className={"task " + t.status}>
+                                <span className="task-dot" />
+                                <div>
+                                  <b>{t.objective}</b>
+                                  <small>
+                                    {labels[t.status] || t.status}
+                                  </small>
                                 </div>
-                              </React.Fragment>
-                            ))}
-                        </div>
-                        <h3>Controls</h3>
-                        <div className="actions">
-                          {mission.status === "queued" && (
-                            <>
-                              <button
-                                disabled={busy}
-                                className="btn primary"
-                                onClick={() =>
-                                  action(
-                                    "/missions/" + mission.id + "/intent",
-                                    { intent: "requested" },
-                                  )
-                                }
-                              >
-                                実行対象にする
-                              </button>
-                              <button
-                                disabled={busy}
-                                className="btn"
-                                onClick={() =>
-                                  action(
-                                    "/missions/" + mission.id + "/intent",
-                                    { intent: "deferred" },
-                                  )
-                                }
-                              >
-                                やらなくてもいい
-                              </button>
-                              <button
-                                disabled={busy}
-                                className="btn"
-                                onClick={() =>
-                                  action(
-                                    "/missions/" + mission.id + "/intent",
-                                    { intent: "pending" },
-                                  )
-                                }
-                              >
-                                判断待ち
-                              </button>
-                            </>
-                          )}
-                          {mission.status === "running" && (
+                                {t.output && (
+                                  <button
+                                    className="link"
+                                    onClick={() => setAsset(t.output)}
+                                  >
+                                    成果案 Rev.{t.output.revision}{" "}
+                                    <ArrowRight size={14} />
+                                  </button>
+                                )}
+                              </div>
+                            </React.Fragment>
+                          ))}
+                      </div>
+                      <DecisionControls
+                        key={mission.id}
+                        mission={mission}
+                        state={s}
+                        busy={
+                          busy || !connected ||
+                          (s.draining && mission.status !== "running")
+                        }
+                        action={action}
+                      />
+                      {mission.artifactId && (
+                        <>
+                          <h3>Artifact</h3>
+                          {artifact?.refs.map((r) => (
                             <button
-                              className="btn danger"
-                              disabled={busy}
-                              onClick={() =>
-                                action("/missions/" + mission.id + "/interrupt")
-                              }
+                              className="asset-row"
+                              key={r.assetId + ":" + r.revision}
+                              onClick={() => setAsset(r)}
                             >
-                              <Square size={14} />
-                              中断
+                              <BookOpen size={17} />
+                              <span>
+                                {findAsset(r)?.name || r.assetId}
+                                <small>
+                                  Revision {r.revision}
+                                  {decisionLabel(artifact, r)}
+                                </small>
+                              </span>
+                              <ChevronRight size={15} />
                             </button>
-                          )}
-                          {mission.status === "blocked" && (
-                            <button
-                              className="btn"
-                              disabled={busy}
-                              onClick={() => {
-                                if (
-                                  confirm(
-                                    "外部操作の成否を確認しましたか？ 再試行します。",
-                                  )
-                                )
-                                  void action(
-                                    "/missions/" + mission.id + "/retry",
-                                  );
-                              }}
-                            >
-                              <RefreshCcw size={15} />
-                              再試行
-                            </button>
-                          )}
-                          {["queued", "blocked"].includes(mission.status) && (
-                            <button
-                              className="btn"
-                              disabled={busy}
-                              onClick={() =>
-                                action(
-                                  "/missions/" + mission.id + "/finalize",
-                                  { outcome: "cancelled" },
-                                )
-                              }
-                            >
-                              取り消し
-                            </button>
-                          )}
-                        </div>
-                        {mission.status === "review" && (
-                          <div className="review-box">
-                            <h3>成果確認</h3>
-                            <p>
-                              結果を確認し、必要なら修正指示や次回に引き継ぐ教訓を入力してください。
-                            </p>
-                            <textarea
-                              value={feedback}
-                              onChange={(e) => setFeedback(e.target.value)}
-                              placeholder="修正指示、またはAgentに引き継ぐ教訓"
-                            />
-                            <div className="actions">
-                              <button
-                                disabled={busy}
-                                className="btn primary"
-                                onClick={() =>
-                                  action(
-                                    "/missions/" + mission.id + "/finalize",
-                                    { outcome: "accepted", feedback },
-                                  )
-                                }
-                              >
-                                採用
-                              </button>
-                              <button
-                                disabled={busy || !feedback.trim()}
-                                className="btn"
-                                onClick={() =>
-                                  action(
-                                    "/missions/" + mission.id + "/revise",
-                                    { instruction: feedback },
-                                  )
-                                }
-                              >
-                                差し戻し
-                              </button>
-                              <button
-                                disabled={busy}
-                                className="btn"
-                                onClick={() =>
-                                  action(
-                                    "/missions/" + mission.id + "/finalize",
-                                    { outcome: "rejected", feedback },
-                                  )
-                                }
-                              >
-                                不採用
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                        {mission.artifactId && (
-                          <>
-                            <h3>Artifact</h3>
-                            {s.artifacts
-                              .find((a) => a.id === mission.artifactId)
-                              ?.refs.map((r) => (
-                                <button
-                                  className="asset-row"
-                                  key={r.assetId + ":" + r.revision}
-                                  onClick={() => setAsset(r)}
-                                >
-                                  <BookOpen size={17} />
-                                  <span>
-                                    {findAsset(r)?.name || r.assetId}
-                                    <small>Revision {r.revision}</small>
-                                  </span>
-                                  <ChevronRight size={15} />
-                                </button>
-                              ))}
-                          </>
-                        )}
-                      </>
-                    ) : (
+                          ))}
+                        </>
+                      )}
+                    </div>
+                    {detailTab === "logs" && (
                       <div className="logs">
                         {mLogs.map((e) => (
                           <div key={e.id}>
@@ -794,6 +676,7 @@ function App() {
                               {findAsset(r)?.name}
                               <small>
                                 Revision {r.revision} · {findAsset(r)?.kind}
+                                {decisionLabel(a, r)}
                               </small>
                             </span>
                             <ChevronRight size={14} />

@@ -1,15 +1,33 @@
 import { resolve, join } from "node:path";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { once } from "node:events";
+import { fingerprint, lock, readState } from "../updater/state.ts";
 import { Store } from "./store.ts";
 import { Engine } from "./engine.ts";
 import { DemoHarness, CodexHarness } from "./harness.ts";
 import { makeApi } from "./api.ts";
 import fastifyStatic from "@fastify/static";
 
-const dir = resolve(process.env.ORCH_DATA_DIR || "data");
+// A release without this handshake only ever sees a disposable directory.
+const commit = process.env.ORCH_MANAGED_COMMIT;
+let dir = resolve(process.env.ORCH_DATA_DIR || "data");
+if (commit) {
+  if (!process.send) throw new Error("Updater IPC required");
+  process.send({ type: "hello", protocol: 1 });
+  const [config] = await once(process, "message");
+  if (config?.type !== "open") throw new Error("Expected updater configuration");
+  dir = config.dir;
+  process.env.ORCH_DATA_DIR = dir;
+  delete process.env.ORCH_MANAGED_COMMIT;
+}
 mkdirSync(dir, { recursive: true });
-const store = new Store(join(dir, "state.sqlite"));
-store.recover();
+lock(join(dir, "server.lock"));
+if (!commit && existsSync(join(dir, "updates", "current.json")))
+  throw new Error("Managed database: use pnpm managed");
+const dbPath = join(dir, "state.sqlite");
+if (commit) readState(dbPath, fingerprint);
+const store = new Store(dbPath);
+if (!commit) store.recover();
 const enabled = process.env.ORCH_CODEX_ENABLED === "1",
   write = process.env.ORCH_CODEX_WRITE === "1";
 const workspace = resolve(process.env.ORCH_CODEX_WORKSPACE || process.cwd());
@@ -17,6 +35,8 @@ if (write && (!enabled || !process.env.ORCH_CODEX_WORKSPACE))
   throw new Error(
     "Workspace-write requires enabling Codex and an explicit ORCH_CODEX_WORKSPACE",
   );
+if (write && realpathSync(workspace) === realpathSync(process.cwd()))
+  throw new Error("Workspace-write requires a separate checkout");
 const engine = new Engine(store, {
   demo: new DemoHarness(),
   codex: new CodexHarness({
@@ -30,12 +50,13 @@ const engine = new Engine(store, {
     ),
   }),
 });
-if (!store.all("project").length)
+engine.draining = Boolean(commit);
+if (!commit && !store.all("project").length)
   store.createProject(
     "Agent Orchestrator",
     "オーケストレーター自身の開発・改善",
   );
-if (!store.all("agent").length) {
+if (!commit && !store.all("agent").length) {
   store.createAgent(
     "もなか",
     "成果と事実を区別し、根拠を明示する。ユーザーの確認を受けて改善を進める。",
@@ -74,6 +95,7 @@ const app = makeApi(
     workspace,
     worker: "local",
     version: "0.1.0",
+    commit,
   }),
   () => void shutdown(),
 );
@@ -83,12 +105,25 @@ if (existsSync(webDir)) {
 }
 const port = Number(process.env.ORCH_PORT || 8787);
 try {
-  await app.listen({ host: "127.0.0.1", port });
+  const address = await app.listen({ host: "127.0.0.1", port });
+  console.log("Agent Orchestrator " + address);
+  if (commit) {
+    process.on("message", (msg: { type: string }) => {
+      if (msg.type === "stop") void shutdown();
+      if (msg.type === "resume" && engine.draining && !stopping) {
+        store.recover();
+        engine.draining = false;
+        process.send?.({ type: "running" });
+      }
+    });
+    process.on("disconnect", () => void shutdown());
+    if (!process.connected) throw new Error("Updater disconnected during startup");
+    process.send!({ type: "ready", address, digest: fingerprint(store.db) });
+  }
 } catch (e) {
   store.close();
   throw e;
 }
-console.log("Agent Orchestrator http://127.0.0.1:" + port);
 const poll = setInterval(() => {
   try {
     engine.tick();
@@ -97,7 +132,9 @@ const poll = setInterval(() => {
   }
 }, 250);
 const autosave = setInterval(
-  () => void save().catch((e) => console.error("Auto Save", e)),
+  () => {
+    if (!engine.draining) void save().catch((e) => console.error("Auto Save", e));
+  },
   Math.max(1000, Number(process.env.ORCH_AUTOSAVE_MS) || 300000),
 );
 async function shutdown() {
@@ -109,16 +146,19 @@ async function shutdown() {
   console.log("Draining: waiting for current execution");
   try {
     await engine.drain();
+    await app.close();
     await saving;
     const path = await save();
     console.log("Shutdown save:", path);
-    await app.close();
     store.close();
+    if (commit && process.connected) process.send?.({ type: "saved", path });
   } catch (e) {
     console.error("Shutdown save failed", e);
     process.exitCode = 1;
     await app.close();
     store.close();
+  } finally {
+    if (commit && process.connected) process.disconnect();
   }
 }
 process.on("SIGINT", () => void shutdown());

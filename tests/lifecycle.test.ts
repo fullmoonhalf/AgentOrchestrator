@@ -7,7 +7,7 @@ import { Store } from "../src/server/store.ts";
 import { Engine } from "../src/server/engine.ts";
 import { DemoHarness, CodexHarness } from "../src/server/harness.ts";
 import { makeApi } from "../src/server/api.ts";
-import type { Mission, Task, Execution } from "../src/domain/model.ts";
+import { decisionTarget, type Mission, type Task, type Execution } from "../src/domain/model.ts";
 
 test("mission lifecycle, fixed revision, memory, recovery, save/load", async () => {
   const dir = await mkdtemp(join(tmpdir(), "orch-"));
@@ -28,15 +28,17 @@ test("mission lifecycle, fixed revision, memory, recovery, save/load", async () 
       intent: "pending" as const,
       inputs: [],
     };
+    const target = (id: string) =>
+      decisionTarget(store.get<Mission>("mission", id), store.snapshot())!;
     const m = store.createMission(base);
     engine.tick();
     assert.equal(store.get<Mission>("mission", m.id).status, "queued");
-    store.setIntent(m.id, "requested");
+    store.setIntent(m.id, "requested", target(m.id));
     engine.tick();
     await engine.drain();
     engine.draining = false;
     assert.equal(store.get<Mission>("mission", m.id).status, "review");
-    store.revise(m.id, "Fix details");
+    store.revise(m.id, "Fix details", target(m.id));
     engine.tick();
     await engine.drain();
     engine.draining = false;
@@ -46,10 +48,12 @@ test("mission lifecycle, fixed revision, memory, recovery, save/load", async () 
     assert.equal(tasks[0]!.output!.revision, 1);
     assert.equal(tasks[1]!.output!.revision, 2);
     assert.equal(tasks[0]!.output!.assetId, tasks[1]!.output!.assetId);
-    const art = store.finalize(m.id, "accepted", "Keep fixed inputs.");
+    const reviewed = target(m.id);
+    const art = store.finalize(m.id, "accepted", "Keep fixed inputs.", reviewed);
+    assert.deepEqual(art.decisionTarget?.output, tasks[1]!.output);
     assert.equal(art.refs.length, 4);
     assert.equal(store.asset(art.refs[2]!).kind, "log");
-    assert.throws(() => store.finalize(m.id, "accepted", ""));
+    assert.throws(() => store.finalize(m.id, "accepted", "", reviewed));
     const next = store.createMission({
       ...base,
       title: "Next",
@@ -68,11 +72,11 @@ test("mission lifecycle, fixed revision, memory, recovery, save/load", async () 
       intent: "requested",
     });
     engine.tick();
-    engine.interrupt(interrupt.id);
+    engine.interrupt(interrupt.id, target(interrupt.id));
     await engine.drain();
     engine.draining = false;
     assert.equal(store.get<Mission>("mission", interrupt.id).status, "blocked");
-    store.retry(interrupt.id);
+    store.retry(interrupt.id, target(interrupt.id));
     const pending = store.queued()!;
     assert.equal(pending.missionId, interrupt.id);
     const interrupted = store.start(pending);
@@ -171,6 +175,75 @@ const fs=require('fs');const args=process.argv.slice(2);let s='';process.stdin.o
     );
   } finally {
     await app.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("v1 records reopen without backfilling historical decisions", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "orch-v1-"));
+  const path = join(dir, "v1.sqlite");
+  let store = new Store(path);
+  try {
+    const project = store.createProject("Compatibility", "");
+    const base = {
+      projectId: project.id,
+      agentId: store.createAgent("Test", "", "demo").id,
+      title: "Legacy",
+      objective: "Check",
+      currentState: "",
+      desiredState: "",
+      workflow: "",
+      intent: "requested" as const,
+      inputs: [],
+    };
+    const old = store.createMission(base);
+    const first = store.success(store.start(store.queued()!), "historical");
+    // Seed the pre-versioning JSON shape, including a plain-text decision event.
+    store.event("mission.accepted", "keep", old.id);
+    const log = store.addAsset("Log", "log", JSON.stringify(store.events(old.id)));
+    const memo = store.addAsset("Memory", "memory", "keep");
+    const createdAt = old.createdAt;
+    store.put("memory", "memory-1", {
+      id: "memory-1", missionId: old.id, projectId: project.id,
+      agentId: base.agentId, ref: memo, createdAt,
+    });
+    store.put("artifact", "legacy", {
+      id: "legacy", missionId: old.id, refs: [first, log, memo],
+      outcome: "accepted", createdAt,
+    });
+    store.put("product", project.productId, {
+      id: project.productId, projectId: project.id, name: project.name,
+      artifactIds: ["legacy"],
+    });
+    store.put("mission", old.id, {
+      ...old, status: "completed", artifactId: "legacy", outcome: "accepted", version: undefined,
+    });
+    const pendingReview = store.createMission({ ...base, inputs: [first] });
+    const output = store.success(store.start(store.queued()!), "unreviewed");
+    store.put("mission", pendingReview.id, {
+      ...pendingReview, status: "review", version: undefined,
+    });
+    const before = store.snapshot();
+    const historicalRows = () => store.db.prepare(
+      "SELECT * FROM records WHERE kind IN ('artifact','asset','memory') ORDER BY rowid",
+    ).all();
+    const history = historicalRows();
+    const events = store.events(old.id);
+    store.close();
+    store = new Store(path);
+    store.recover();
+    assert.deepEqual(store.snapshot(), before);
+    const m = store.get<Mission>("mission", pendingReview.id);
+    const target = decisionTarget(m, store.snapshot())!;
+    assert.equal(target.version, 0);
+    const artifact = store.finalize(m.id, "accepted", "", target);
+    assert.deepEqual(artifact.decisionTarget?.output, output);
+    assert.equal(store.get<Mission>("mission", m.id).version, 1);
+    assert.deepEqual(historicalRows().slice(0, history.length), history);
+    assert.deepEqual(store.events(old.id), events);
+    assert.deepEqual(store.snapshot().products[0]!.artifactIds, ["legacy", artifact.id]);
+  } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
   }

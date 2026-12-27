@@ -28,6 +28,14 @@ Demo は実行系を確認するための固定出力であり、LLMによる分
 
 実行中の中断は可能。中断・異常終了後は自動再試行しない。外部操作の成否を確かめて明示的に再試行する。
 
+### 操作対象と履歴
+
+Mission 詳細では、画面を開いた時点の操作対象を固定する。自動更新で対象が変わると操作を停止する。「確認する」で新しい対象を開き、本文や実行結果を再確認する。入力した修正指示・教訓は別の対象に引き継がない。
+
+- `/api/missions/:id/` 以下の `intent`、`interrupt`、`retry`、`revise`、`finalize` には、確認時の `target` が必須。旧画面は再読み込みする。
+- `target` は Mission の `status` と `version`、`taskId`、`executionId`（未着手時は null）、`output`（成果確認時の固定 `{assetId, revision}`、それ以外は null）を含む。`src/domain/model.ts` の `decisionTarget` で同一スナップショットから取得する。形式不備は HTTP 400、対象不一致は HTTP 409。対象を差し替えて自動再送しない。
+- 新しい操作の活動ログには判断対象を記録する。採用した成果は `outcome === "accepted"` の Artifact の `decisionTarget.output` で特定できる。旧DBの Mission は `version` 未設定を 0 として扱い、既存 Artifact の採用対象は推測・追記しない。
+
 ## Codex でオーケストレーター自身を改善する
 
 認証済みの Codex CLI を用意してから、まず read-only で起動する。CLI の認証・モデル利用枠は利用者自身で管理する。
@@ -49,6 +57,10 @@ pnpm start
 
 コード変更を委任する段階では、稼働中のソースとは別の作業ツリー・ブランチを用意し、`ORCH_CODEX_WORKSPACE` をその場所に変更した上で `ORCH_CODEX_WRITE=1` を設定する。実行前に作業ツリーの内容、CLI の設定、権限、利用枠を確認する。
 CLI の結果を採用しても、Git merge、push、deploy は行わない。変更差分とテストを人間が確認する。API から unrestricted mode を指定する機能はない。
+
+## ローカル自己更新
+
+[導入・更新・復旧手順](docs/self-update.md) を参照。対応版を一度手動で導入し、既存 v1 DB を `pnpm managed <初期版の完全SHA>` で管理する。以降は元のディレクトリで `pnpm managed` を使う。採用済み Artifact と更新先コミットを別途端末で確認する。採用だけでは更新されない。更新履歴はデータディレクトリの `updates/history.jsonl` に残る。通常の `pnpm start` では自己更新できない。
 
 ## 保存と移管
 
@@ -81,6 +93,6 @@ CLI の結果を採用しても、Git merge、push、deploy は行わない。�
 
 ## 初期実装の対象外
 
-複数 Worker・並行実行、自律的 Mission 発見、Workflow の自動分解と一般 DAG、外部サービス/ファイルの Version adapter、保存可能な Filter 定義、実ファイルや Git revision の Asset 化、Agent の skill/plugin/MCP 管理、自動的な記憶要約、利用量/費用の集計と予算停止、権限外リソースの個別承認と相談、実行中の双方向修正指示、認証付きのリモート UI、自己更新とロールバック。現在は単一ローカルプロセス、文字列 Asset、手動フィルター（固定参照選択）、成果レビューと中断を優先した。
+複数 Worker・並行実行、自律的 Mission 発見、Workflow の自動分解と一般 DAG、外部サービス/ファイルの Version adapter、保存可能な Filter 定義、実ファイルや Git revision の Asset 化、Agent の skill/plugin/MCP 管理、自動的な記憶要約、利用量/費用の集計と予算停止、権限外リソースの個別承認と相談、実行中の双方向修正指示、認証付きのリモート UI、自動 DB 巻き戻し、Updater 自身の自動更新。現在は単一ローカルプロセス、文字列 Asset、手動フィルター（固定参照選択）、成果レビューと中断を優先した。
 
 ローカルの利用者を信頼する実験的実装。外部公開しないこと。ログには入力やモデルの出力が含まれる可能性があるため、機密情報を含むデータを保存する際は注意。Asset の変更禁止はアプリケーションレベルでの保証であり、DB の直接操作に対する耐改ざん性はない。
