@@ -576,6 +576,12 @@ label {
   border: 1px solid #cce4df;
   border-radius: 8px;
 }
+.review-box .asset-text {
+  max-height: 50vh;
+  overflow: auto;
+  margin: 12px 0;
+  background: white;
+}
 .review-box h3 {
   margin: 0;
 }
@@ -828,4 +834,85 @@ textarea {
   .setting-row {
     flex-wrap: wrap;
   }
+}
+
+.review-discussion {
+  border-block: 1px solid #cce4df;
+  margin: 16px 0;
+  padding: 16px 0;
+}
+.review-discussion h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #116566;
+  overflow-wrap: anywhere;
+}
+.review-discussion small {
+  margin: 6px 0;
+  color: #506577;
+}
+.review-discussion summary {
+  cursor: pointer;
+  font-size: 13px;
+  margin: 10px 0;
+}
+.review-thread {
+  max-height: 42vh;
+  overflow: auto;
+  padding: 0 12px;
+  margin: 10px 0;
+  background: white;
+  border-radius: 8px;
+}
+.review-thread article {
+  padding: 12px 0;
+  font-size: 13px;
+}
+.review-thread article + article {
+  border-top: 1px solid var(--line);
+}
+.review-thread .review-question {
+  width: fit-content;
+  max-width: 90%;
+  margin: 0 0 12px auto;
+  padding: 8px 12px;
+  background: #e4f3f2;
+  border-radius: 10px 10px 2px 10px;
+  color: #144f51;
+}
+.review-thread .review-error {
+  color: #a33b2a;
+}
+.review-box textarea {
+  margin-top: 8px;
+}
+.release {
+  overflow-wrap: anywhere;
+}
+.release small, .release code {
+  display: block;
+  margin: 7px 0;
+  line-height: 1.6;
+}
+.release small {
+  color: #556578;
+}
+.release code {
+  color: #096c71;
+}
+.release-row {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.release summary {
+  cursor: pointer;
+  padding: 6px 0;
+  font-weight: 600;
+}
+.release .asset-text {
+  white-space: pre;
+  max-height: 420px;
+  overflow: auto;
 }

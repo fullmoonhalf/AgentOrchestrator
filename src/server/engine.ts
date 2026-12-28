@@ -1,15 +1,22 @@
-import { Store } from "./store.ts";
+import type { Development } from "./git.ts";
+import { Store, TargetConflict } from "./store.ts";
 import type { Harness } from "./harness.ts";
-import type {
-  Agent,
-  Mission,
-  Task,
-  Memory,
-  Execution,
+import {
+  sameTarget,
+  type ReviewTurn,
+  type Agent,
+  type DecisionTarget,
+  type Mission,
+  type Task,
+  type Memory,
+  type Execution,
 } from "../domain/model.ts";
 export class Engine {
-  private active: {
+  private active: ({
     execution: Execution;
+  } | {
+    turn: ReviewTurn;
+  }) & {
     controller: AbortController;
     promise: Promise<void>;
   } | null = null;
@@ -17,6 +24,7 @@ export class Engine {
   constructor(
     readonly store: Store,
     readonly harnesses: Record<Agent["harness"], Harness>,
+    readonly development?: Development,
   ) {}
   tick() {
     if (this.draining || this.active) return;
@@ -57,6 +65,9 @@ export class Engine {
           mission.id,
           execution.id,
         );
+        controller.signal.throwIfAborted();
+        if (mission.development && !this.development) throw new Error("開発 Workspace が無効です。");
+        const workspace = mission.development && this.development!.prepare(this.store, mission, task, execution);
         const report = await this.harnesses[agent.harness].run({
           agent,
           mission,
@@ -64,13 +75,14 @@ export class Engine {
           inputs,
           memory,
           previous,
+          workspace: workspace?.cwd,
           executionId: execution.id,
           signal: controller.signal,
           event: (type, msg) =>
             this.store.event(type, msg, mission.id, execution.id),
         });
         if (controller.signal.aborted) throw new Error("中断指示");
-        this.store.success(execution, report);
+        this.store.success(execution, report, workspace && this.development!.finish(workspace));
       } catch (e) {
         this.store.fail(
           execution,
@@ -83,16 +95,50 @@ export class Engine {
     });
     this.active = { execution, controller, promise };
   }
-  interrupt(mid: string) {
-    if (this.active?.execution.missionId !== mid)
-      throw new Error("Mission is not running");
-    this.store.event(
-      "mission.interrupt",
-      "中断指示を受理",
-      mid,
-      this.active.execution.id,
-    );
+  interrupt(mid: string, target: DecisionTarget) {
+    if (
+      !this.active || !("execution" in this.active) ||
+      this.active.execution.missionId !== mid ||
+      this.active.execution.id !== target.executionId ||
+      this.active.controller.signal.aborted
+    )
+      throw new TargetConflict();
+    this.store.recordInterrupt(mid, target);
     this.active.controller.abort();
+  }
+  ask(mid: string, target: DecisionTarget, question: string, previousTurnId: string | null) {
+    if (this.draining || this.active)
+      throw new TargetConflict("Worker は使用中または停止中です。終了後に質問してください。");
+    const { turn, ...context } = this.store.startReview(mid, target, question, previousTurnId);
+    const controller = new AbortController();
+    const { signal } = controller;
+    const promise = Promise.resolve().then(async () => {
+      try {
+        signal.throwIfAborted();
+        const harness = this.harnesses[context.agent.harness];
+        if (!harness.answer) throw new Error("読み取り専用の回答に対応していません。");
+        const answer = await harness.answer({ ...context, question, signal });
+        signal.throwIfAborted();
+        if (!answer.trim()) throw new Error("回答が空でした。");
+        this.store.endReview(turn.id, { status: "completed", answer });
+      } catch (e) {
+        this.store.endReview(turn.id, signal.aborted
+          ? { status: "cancelled", error: "回答生成を中断しました。" }
+          : { status: "failed", error: e instanceof Error ? e.message : String(e) });
+      } finally {
+        this.active = null;
+      }
+    });
+    this.active = { turn, controller, promise };
+    return turn;
+  }
+  interruptReview(mid: string, target: DecisionTarget, turnId: string) {
+    const job = this.active;
+    if (!job || !("turn" in job) || job.turn.id !== turnId ||
+        job.turn.missionId !== mid || !sameTarget(job.turn.target, target) ||
+        job.controller.signal.aborted)
+      throw new TargetConflict();
+    job.controller.abort();
   }
   async drain() {
     this.draining = true;

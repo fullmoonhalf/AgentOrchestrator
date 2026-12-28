@@ -10,6 +10,8 @@
     "dev": "concurrently -k \"node --experimental-transform-types --watch src/server/main.ts\" \"vite --host 127.0.0.1\"",
     "build": "tsc --noEmit && vite build",
     "start": "node --experimental-transform-types src/server/main.ts",
+    "managed": "node --experimental-transform-types src/updater/main.ts",
+    "test:update": "node --experimental-transform-types --test tests/update.integration.ts",
     "test": "node --experimental-transform-types --test tests/*.test.ts",
     "typecheck": "tsc --noEmit"
   },

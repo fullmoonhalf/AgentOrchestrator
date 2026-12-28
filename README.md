@@ -21,12 +21,34 @@ Demo は実行系を確認するための固定出力であり、LLMによる分
 
 1. New Mission で目的、現状、期待状態、Workflow requirements を定義する。
 2. Agent を選び、「やってほしい」にする。判断待ち・やらなくてもいいは実行しない。
-3. Task が実行され、Mission が成果確認待ちになる。ログと成果案を読む。
+3. Task が実行され、Mission が成果確認待ちになる。ログと成果案を読み、必要に応じて担当 Agent に質問する。
 4. 採用、不採用、差し戻しを選ぶ。差し戻しは同じ Mission に依存する新しい Task と成果 Revision を追加する。
 5. 採用時に記入した教訓は Agent の project-scoped Memory になる。採用・不採用・取り消しで Mission を閉じると Artifact が一つだけ確定され、実行結果の Revision とログ Asset が Product に加わる。
 6. 次の Mission に必要な Asset の Revision を明示的に選ぶ。採用済み結果だけを選ぶか、古い結果や不採用案も資料として使うかは現時点では人間が判断する。
 
 実行中の中断は可能。中断・異常終了後は自動再試行しない。外部操作の成否を確かめて明示的に再試行する。
+
+### 成果確認中の質疑応答
+
+1. Inbox または Missions から成果確認待ちの Mission を開く。成果案の下の「質問を送信」で説明や検証結果の根拠を尋ねる。Demo は引用を含む定型応答。Codex は報告に書かれた内容を説明し、テストの再実行は行わない。
+2. 生成中は回答を待つか「回答生成を中断」を選ぶ。単一 Worker のため別の処理中は送信できない。失敗・中断後は「前の質問を再入力」で内容を確認してから手動で送信する。停止・自己更新は回答生成の終了も待つ。異常終了後は再起動時に中断として記録する。
+3. 質問は成果や Task、Memory を変更しない。修正が必要なら別欄に指示を書いて「差し戻し」を選ぶ。次の Revision では過去の対話を折りたたんで表示し、新しい回答には渡さない。採用・不採用・取り消しの確定時に対話があれば全 Revision の質問、回答、状態、時刻、対象を「成果確認の対話ログ」として Artifact に追加する。Products からも参照できる。
+
+質問は `POST /api/missions/:id/questions`。本文には確認した `target`、`question`（空白を除き空でなく最大8,000文字）、`previousTurnId`（同一対象の直前の質問 ID、初回は null）を指定する。HTTP 202 で開始した質問を返す。`GET /api/state` の `reviewTurns` で状態（running / completed / failed / cancelled / interrupted）を確認する。中断は `POST /api/missions/:id/questions/interrupt` に `target` と `turnId` を送る。旧対象、重複、回答生成中の確定・差し戻しは HTTP 409。DB v1 の records に reviewTurn を追加し、既存 Artifact の補完は行わない。対話非対応版へ戻した場合、その版では未確定の対話を表示・ログ化できないため、対話のある Mission の確定は対応版で行う。
+
+**Codex の権限と送信範囲**
+
+- 質問では担当 Agent の設定、Mission（目的、Workflow、入力参照など）、対象 Task、固定した成果報告全文、同じ対象の質疑履歴と質問をモデルへ送る。入力 Asset 本文、活動ログ、別の Memory は追加取得しない。長文はモデルの上限で失敗したり、文脈が圧縮されたりする可能性がある。質問・回答は DB、バックアップ、確定ログに残る。機密情報の扱いに注意する。
+- `ORCH_CODEX_WRITE` と Task の作業場所を使わず、一時ディレクトリから新規の `codex exec` を起動する。read-only、承認要求禁止、ユーザー設定・ルールの読み込み除外、Web 検索・シェル・アプリ・プラグイン・フック・メモリ等の無効化を指定する。CLI が引数を拒否したら失敗として記録し、通常 Task への切り替えは行わない。
+- CLI 自身は認証情報を利用し、モデル通信や一時回答ファイルへの書き込みを行う。read-only は主にモデルが起動するコマンドへの制約で、ホスト全体の隔離やファイルの読み取り禁止を保証しない。CLI の版や管理設定で利用可能なツールが変わり得る。導入前に権限と接続先を確認する。
+
+### 操作対象と履歴
+
+Mission 詳細では、画面を開いた時点の操作対象を固定する。自動更新で対象が変わると操作を停止する。「確認する」で新しい対象を開き、本文や実行結果を再確認する。入力した修正指示・教訓は別の対象に引き継がない。
+
+- `/api/missions/:id/` 以下の `intent`、`interrupt`、`retry`、`revise`、`finalize` には、確認時の `target` が必須。旧画面は再読み込みする。
+- `target` は Mission の `status` と `version`、`taskId`、`executionId`（未着手時は null）、`output`（成果確認時の固定 `{assetId, revision}`、それ以外は null）を含む。`src/domain/model.ts` の `decisionTarget` で同一スナップショットから取得する。形式不備は HTTP 400、対象不一致は HTTP 409。対象を差し替えて自動再送しない。
+- 新しい操作の活動ログには判断対象を記録する。採用した成果は `outcome === "accepted"` の Artifact の `decisionTarget.output` で特定できる。旧DBの Mission は `version` 未設定を 0 として扱い、既存 Artifact の採用対象は推測・追記しない。
 
 ## Codex でオーケストレーター自身を改善する
 
@@ -47,8 +69,24 @@ pnpm start
 「開発担当」を選び、docs/bootstrap.md の第1 Mission を発行する。
 本物の Codex CLI の実行は利用者の環境で確認する必要がある。今回の自動テストではモック CLI で stdin、引数、標準出力イベント、結果ファイルの取得を確認済み。
 
-コード変更を委任する段階では、稼働中のソースとは別の作業ツリー・ブランチを用意し、`ORCH_CODEX_WORKSPACE` をその場所に変更した上で `ORCH_CODEX_WRITE=1` を設定する。実行前に作業ツリーの内容、CLI の設定、権限、利用枠を確認する。
-CLI の結果を採用しても、Git merge、push、deploy は行わない。変更差分とテストを人間が確認する。API から unrestricted mode を指定する機能はない。
+### 開発 Mission と Git
+
+1. 稼働版とデータディレクトリから独立した信頼できる開発用 Git リポジトリのルートを `ORCH_CODEX_WORKSPACE` に指定し、`ORCH_CODEX_ENABLED=1`、`ORCH_CODEX_WRITE=1` で起動する。起点コミットのオブジェクト、リポジトリの隣への書き込み権限、Git の設定と CLI 権限を確認する。Push を使う場合は開発リポジトリの `origin` が既に設定済みであること。
+2. New Mission で Codex Agent と「開発 Mission」を選び、**完全な小文字 SHA** を確認して発行する。管理起動時は稼働 SHA を入力欄に表示する。開発リポジトリに存在しない SHA や Branch 名は使えない。未指定の通常 Mission と既存の Codex Mission は書き込み設定が有効でも read-only。判断待ち・やらなくてもいいの間は作業ツリーを作らない。
+3. 実行ごとに `mission/<Mission ID>/<Execution ID>` とリポジトリの隣の専用 Worktree を作る。起点の追跡対象だけを展開する。未コミットの変更、node_modules やローカル設定は引き継がない。必要な検証準備は Workflow で指示する。成功時に専用ツリーの変更を Git の通常の除外設定で一括保存する。差分なし、Agent による HEAD 変更、保存失敗等は要確認になる。機密ファイルや不要な生成物が混入しないよう事前に除外設定、採用前に差分を確認する。
+4. Mission 詳細で成果、起点と固定コミット間の差分、質問・回答を確認する。差し戻しでは直前の成果ツリーを新しい Worktree に展開し、元の起点を親として累積差分をコミットする。これにより差し戻した中間コミットを Push に含めない。再試行では同じ固定入力から別の作業場所を作り、失敗時の編集は元の場所に残す。自動削除はしない。
+5. 採用後に **Releases** で対象を選ぶ。採用だけでは Push も更新も行わない。Push は表示された単一の origin と開発 Branch が対象。main への送信は別ボタンで main と入力して再確認する。Force Push はしない。HTTPS（認証情報なし）、GitHub 形式の SSH、試験用の絶対ローカルパスに対応する。送信先に認証情報を埋め込まない。通信断や中断時はリモートの SHA を照合してから明示的に再承認する。
+6. 稼働環境への反映は [Updater の導入・更新・復旧手順](docs/self-update.md) を参照。Push は反映の前提ではない。起点が現在の稼働 SHA と異なる場合、差分を自動マージしないので稼働版固有の変更を失わないか確認する。
+
+DB v1 の records に workspace（Execution 単位）と push（試行単位）を追加する。開発成果の Artifact は `git` で Execution、採否判断対象の成果 Revision と固定 SHA を保持する。過去の Artifact・Asset は補完しない。Git オブジェクト自体は DB バックアップに含まれない。開発リポジトリ、Branch、Worktree も保全し、後からパスを変えないこと。
+
+## ローカル自己更新
+
+現在の起動方法に合わせて手順を選ぶ。初回の切替は人間が行う。
+
+- **通常起動（`pnpm start`）** → [管理起動の初回導入](docs/self-update.md#管理起動の初回導入)。通常起動のままでは自己更新できない。
+- **旧 Updater で管理中（`pnpm managed`）** → [既存の管理環境からの初回移行](docs/self-update.md#既存の管理環境からの初回移行)。旧端末で対応版を適用し、終了後に適用先で一度だけ `adopt-updater` を実行する。
+- **移行済み** → 新しい起動元（`source.cwd`）で同じ設定のまま `pnpm managed` を実行する。[Web からの更新](docs/self-update.md#web-からの更新)と履歴の確認は Releases で行う。履歴の原本はデータディレクトリの `updates/history.jsonl` に残る。
 
 ## 保存と移管
 
@@ -75,12 +113,14 @@ CLI の結果を採用しても、Git merge、push、deploy は行わない。�
 - `src/server/store.ts`: SQLite 永続化、状態遷移、ログ、Artifact と Asset
 - `src/server/engine.ts`: スケジューラー、Execution、停止と再開
 - `src/server/harness.ts`: Demo / Codex CLI adapter
+- `src/server/git.ts`: 専用 Worktree、コミットと Push
+- `src/updater/`: 管理起動、リリース検証、切替と履歴
 - `src/server/api.ts`: ローカル REST API
 - `src/web/`: Dashboard
 - `tests/`: 回帰テスト
 
 ## 初期実装の対象外
 
-複数 Worker・並行実行、自律的 Mission 発見、Workflow の自動分解と一般 DAG、外部サービス/ファイルの Version adapter、保存可能な Filter 定義、実ファイルや Git revision の Asset 化、Agent の skill/plugin/MCP 管理、自動的な記憶要約、利用量/費用の集計と予算停止、権限外リソースの個別承認と相談、実行中の双方向修正指示、認証付きのリモート UI、自己更新とロールバック。現在は単一ローカルプロセス、文字列 Asset、手動フィルター（固定参照選択）、成果レビューと中断を優先した。
+複数 Worker・並行実行、自律的 Mission 発見、Workflow の自動分解と一般 DAG、外部サービス/ファイルの Version adapter、保存可能な Filter 定義、実ファイルや Git revision の Asset 化、Agent の skill/plugin/MCP 管理、自動的な記憶要約、利用量/費用の集計と予算停止、権限外リソースの個別承認と相談、実行中の双方向修正指示、認証付きのリモート UI、自動 DB 巻き戻し、Updater 自身の自動更新。現在は単一ローカルプロセス、文字列 Asset、手動フィルター（固定参照選択）、成果レビューと中断を優先した。
 
 ローカルの利用者を信頼する実験的実装。外部公開しないこと。ログには入力やモデルの出力が含まれる可能性があるため、機密情報を含むデータを保存する際は注意。Asset の変更禁止はアプリケーションレベルでの保証であり、DB の直接操作に対する耐改ざん性はない。
