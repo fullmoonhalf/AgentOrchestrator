@@ -7,6 +7,7 @@ import {
   decisionTarget,
   sameTarget,
   type DecisionTarget,
+  type ReviewTurn,
   type State,
   type Project,
   type Agent,
@@ -24,8 +25,8 @@ import {
 
 const id = () => randomUUID();
 export class TargetConflict extends Error {
-  constructor() {
-    super("操作対象が変わりました。現在の状態と成果を再確認してください。");
+  constructor(message = "操作対象が変わりました。現在の状態と成果を再確認してください。") {
+    super(message);
   }
 }
 
@@ -105,6 +106,7 @@ export class Store {
       missions: this.all("mission"),
       tasks: this.all("task"),
       executions: this.all("execution"),
+      reviewTurns: this.all("reviewTurn"),
       products: this.all("product"),
       artifacts: this.all("artifact"),
       assets: this.all("asset"),
@@ -367,6 +369,9 @@ export class Store {
     });
   }
   recover() {
+    for (const turn of this.all<ReviewTurn>("reviewTurn"))
+      if (turn.status === "running")
+        this.endReview(turn.id, { status: "interrupted", error: "前回の回答生成が途中で停止しました。" });
     for (const e of this.all<Execution>("execution").filter(
       (e) => e.status === "running",
     ))
@@ -375,6 +380,42 @@ export class Store {
         "前回の実行が途中で停止した可能性があります。外部操作の成否を確認してから再試行してください。",
         "interrupted",
       );
+  }
+  private settledHistory(mid: string) {
+    const turns = this.all<ReviewTurn>("reviewTurn").filter((t) => t.missionId === mid);
+    if (turns.some((t) => t.status === "running"))
+      throw new TargetConflict("回答の完了を待つか、回答生成を中断してください。");
+    return turns;
+  }
+  startReview(mid: string, target: DecisionTarget, question: string, previousTurnId: string | null) {
+    return this.atomic(() => {
+      const mission = this.checkTarget(mid, target, ["review"]);
+      const history = this.settledHistory(mid).filter((t) => sameTarget(t.target, target));
+      if ((history.at(-1)?.id ?? null) !== previousTurnId)
+        throw new TargetConflict("対話履歴が更新されました。確認してから質問してください。");
+      if (!question.trim()) throw new Error("質問を入力してください。");
+      const agent = this.get<Agent>("agent", mission.agentId);
+      const report = this.asset(target.output!);
+      const task = this.get<Task>("task", target.taskId);
+      const turn: ReviewTurn = {
+        id: id(), missionId: mid, agentId: agent.id, target, question,
+        startedAt: now(), endedAt: null, status: "running", answer: null, error: null,
+      };
+      this.put("reviewTurn", turn.id, turn);
+      this.event("review.started", JSON.stringify({ turnId: turn.id, target, agentId: agent.id }), mid);
+      return { turn, agent, mission, task, report, history };
+    });
+  }
+  endReview(turnId: string, result:
+    | { status: "completed"; answer: string }
+    | { status: "failed" | "interrupted" | "cancelled"; error: string },
+  ) {
+    return this.atomic(() => {
+      const turn = this.get<ReviewTurn>("reviewTurn", turnId);
+      if (turn.status !== "running") throw new TargetConflict();
+      this.put<ReviewTurn>("reviewTurn", turnId, { ...turn, ...result, endedAt: now() });
+      this.event("review." + result.status, JSON.stringify({ turnId }), turn.missionId);
+    });
   }
   recordInterrupt(mid: string, target: DecisionTarget) {
     return this.atomic(() => {
@@ -404,6 +445,7 @@ export class Store {
   revise(mid: string, instruction: string, target: DecisionTarget) {
     return this.atomic(() => {
       const m = this.checkTarget(mid, target, ["review"]);
+      this.settledHistory(mid);
       this.addTask(mid, instruction, target.taskId);
       this.setMission(m, "queued", { intent: "requested" });
       this.event(
@@ -426,6 +468,7 @@ export class Store {
         target,
         outcome === "cancelled" ? ["queued", "blocked", "review"] : ["review"],
       );
+      const turns = this.settledHistory(mid);
       if (m.status === "queued") {
         const t = this.get<Task>("task", target.taskId);
         this.put("task", t.id, { ...t, status: "cancelled" });
@@ -446,6 +489,11 @@ export class Store {
         .filter((t) => t.missionId === mid && t.output)
         .map((t) => t.output!);
       const refs = [...outputs, logRef];
+      if (turns.length)
+        refs.push(this.addAsset(
+          m.title + " — 成果確認の対話ログ", "log",
+          JSON.stringify(turns, null, 2), "review-" + mid,
+        ));
       if (outcome === "accepted" && feedback.trim()) {
         const memoryRef = this.addAsset(
           "学習メモ：" + m.title,

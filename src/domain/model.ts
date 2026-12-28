@@ -87,6 +87,19 @@ export interface DecisionTarget {
   executionId: string | null;
   output: AssetRef | null;
 }
+/** One question and its answer attempt. A revision's thread is ordered by insertion. */
+export interface ReviewTurn {
+  id: string;
+  missionId: string;
+  agentId: string;
+  target: DecisionTarget;
+  question: string;
+  startedAt: string;
+  endedAt: string | null;
+  status: "running" | "completed" | "failed" | "cancelled" | "interrupted";
+  answer: string | null;
+  error: string | null;
+}
 export interface Product {
   id: string;
   projectId: string;
@@ -115,6 +128,7 @@ export interface State {
   missions: Mission[];
   tasks: Task[];
   executions: Execution[];
+  reviewTurns: ReviewTurn[];
   products: Product[];
   artifacts: Artifact[];
   assets: Asset[];

@@ -165,6 +165,16 @@ test("local managed release, rejection, preflight failure, rollback and failed-b
     }
     assert.fail("Did not reach " + status);
   }
+  const reviewed = await queue("Discussion test");
+  await waitFor(restarted, reviewed, "review");
+  const snapshot: State = await (await fetch(restarted + "/api/state")).json();
+  const target = decisionTarget(snapshot.missions.find(m => m.id === reviewed)!, snapshot);
+  const question = await fetch(restarted + "/api/missions/" + reviewed + "/questions", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ target, question: "Explain this report", previousTurnId: null }),
+  });
+  assert.equal(question.status, 202);
+  const turnId = (await question.json()).id;
   const active = await queue("Drain test");
   const queued = await queue("Next");
   await waitFor(restarted, active, "running");
@@ -186,6 +196,12 @@ test("local managed release, rejection, preflight failure, rollback and failed-b
   const rolledBack = log().findLast(e => e.phase === "verified").address;
   assert.equal(await running(rolledBack), old);
   await waitFor(rolledBack, queued, "review");
+  const restored: State = await (await fetch(rolledBack + "/api/state")).json();
+  const turn = restored.reviewTurns.find(r => r.id === turnId);
+  assert.equal(turn?.status, "completed");
+  assert.deepEqual(turn.target, target);
+  assert.match(turn.answer!, /デモ回答/);
+  assert.equal(restored.missions.find(m => m.id === reviewed)?.status, "review");
   const beforeFailure = readState(db, fingerprint);
   await first.approve(apply, broken);
   await first.until("Restored database or listen address mismatch");

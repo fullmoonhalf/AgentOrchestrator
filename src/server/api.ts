@@ -54,7 +54,8 @@ export function makeApi(
   // A request may still be uploading its body when draining starts.
   app.addHook("preHandler", async (req, reply) => {
     if (engine.draining && req.method === "POST" &&
-        req.routeOptions.url !== "/api/missions/:id/interrupt")
+        req.routeOptions.url !== "/api/missions/:id/interrupt" &&
+        req.routeOptions.url !== "/api/missions/:id/questions/interrupt")
       return reply.code(503).send({ error: "Shutdown in progress" });
   });
   app.setErrorHandler((err, req, reply) =>
@@ -70,6 +71,20 @@ export function makeApi(
   app.get("/api/missions/:id/events", (req) =>
     store.events(z.object({ id: short }).parse(req.params).id),
   );
+  app.post("/api/missions/:id/questions", (req, reply) => {
+    const { id } = z.object({ id: short }).parse(req.params);
+    const x = z.strictObject({
+      target, question: z.string().trim().min(1).max(8000), previousTurnId: short.nullable(),
+    }).parse(req.body);
+    const turn = engine.ask(id, x.target, x.question, x.previousTurnId);
+    return reply.code(202).send(turn);
+  });
+  app.post("/api/missions/:id/questions/interrupt", (req) => {
+    const { id } = z.object({ id: short }).parse(req.params);
+    const x = z.strictObject({ target, turnId: short }).parse(req.body);
+    engine.interruptReview(id, x.target, x.turnId);
+    return { ok: true };
+  });
   app.post("/api/projects", (req) => {
     const x = z
       .object({ name: short, description: long.default("") })

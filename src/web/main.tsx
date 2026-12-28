@@ -43,6 +43,7 @@ const empty: Snapshot = {
   missions: [],
   tasks: [],
   executions: [],
+  reviewTurns: [],
   products: [],
   artifacts: [],
   assets: [],
@@ -513,10 +514,8 @@ function App() {
                         key={mission.id}
                         mission={mission}
                         state={s}
-                        busy={
-                          busy || !connected ||
-                          (s.draining && mission.status !== "running")
-                        }
+                        busy={busy || !connected}
+                        draining={s.draining}
                         action={action}
                       />
                       {mission.artifactId && (
@@ -749,7 +748,7 @@ function App() {
                 <div className="setting-row">
                   <div>
                     <b>安全なシャットダウン</b>
-                    <small>新規実行を停止し、現在のTaskを待って保存。</small>
+                    <small>新規実行を停止し、実行中のTaskや回答生成を待って保存。</small>
                   </div>
                   <button
                     className="btn danger"
@@ -757,7 +756,7 @@ function App() {
                     onClick={() => {
                       if (
                         confirm(
-                          "進行中のTaskを待機してシャットダウンしますか？",
+                          "進行中のTaskや回答生成を待ってシャットダウンしますか？",
                         )
                       )
                         void action("/shutdown");

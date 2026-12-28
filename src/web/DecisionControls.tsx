@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { RefreshCcw, Square } from "lucide-react";
+import { ReviewDiscussion } from "./ReviewDiscussion.tsx";
 import {
   decisionTarget,
   sameTarget,
@@ -10,12 +11,14 @@ import {
 export function DecisionControls({
   mission,
   state,
-  busy,
+  busy: unavailable,
+  draining,
   action,
 }: {
   mission: Mission;
   state: State;
   busy: boolean;
+  draining: boolean;
   action: (path: string, body: unknown) => Promise<unknown>;
 }) {
   // The parent keys this component by mission and keeps it mounted on the log tab.
@@ -23,6 +26,7 @@ export function DecisionControls({
   const current = decisionTarget(mission, state);
   const [target, setTarget] = useState(current);
   const [feedback, setFeedback] = useState("");
+  const busy = unavailable || (draining && mission.status !== "running");
   if (mission.artifactId) return null;
   if (!current)
     return <p role="alert">操作対象を特定できません。活動ログを確認してください。</p>;
@@ -58,10 +62,28 @@ export function DecisionControls({
         a.revision === target.output.revision,
     );
     if (!report) return <p role="alert">確認対象の成果を参照できません。</p>;
+    const turns = (state.reviewTurns ?? []).filter((t) => t.missionId === mission.id);
+    const answering = turns.some((t) => t.status === "running");
+    const agent = state.agents.find((a) => a.id === mission.agentId);
     return (
       <div className="review-box">
         <h3>成果確認 · Rev.{report.revision}</h3>
         <pre className="asset-text">{report.content}</pre>
+        {agent && (
+          <ReviewDiscussion
+            key={target.taskId}
+            target={target}
+            turns={turns}
+            agent={agent}
+            send={send}
+            busy={busy}
+            canInterrupt={!unavailable}
+            workerBusy={state.executions.some((e) => e.status === "running") ||
+              state.reviewTurns?.some((t) => t.status === "running")}
+          />
+        )}
+        <h3>Rev.{report.revision} の採否・修正指示</h3>
+        {answering && <small>回答の完了または中断後に判断できます。</small>}
         <textarea
           value={feedback}
           disabled={busy}
@@ -70,21 +92,21 @@ export function DecisionControls({
         />
         <div className="actions">
           <button
-            disabled={busy}
+            disabled={busy || answering}
             className="btn primary"
             onClick={() => send("finalize", { outcome: "accepted", feedback })}
           >
             Rev.{report.revision} を採用
           </button>
           <button
-            disabled={busy || !feedback.trim()}
+            disabled={busy || answering || !feedback.trim()}
             className="btn"
             onClick={() => send("revise", { instruction: feedback })}
           >
             差し戻し
           </button>
           <button
-            disabled={busy}
+            disabled={busy || answering}
             className="btn"
             onClick={() => send("finalize", { outcome: "rejected", feedback })}
           >
