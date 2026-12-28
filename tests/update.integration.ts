@@ -67,8 +67,23 @@ test("local managed release, rejection, preflight failure, rollback and failed-b
   store.success(store.start(store.queued()!), "fixture report");
   const a = store.finalize(m.id, "accepted", "memory",
     decisionTarget(store.get<Mission>("mission", m.id), store.snapshot())!);
-  store.createMission({ ...base, intent: "pending" });
-  store.createMission({ ...base, intent: "deferred" });
+  const productId = store.snapshot().products[0]!.id;
+  const filter = store.changeFilter(productId, { action: "create", definition: {
+    name: "Reports", description: "", conditions: { kind: "report" }, include: [], exclude: [],
+  } });
+  const report = a.decisionTarget!.output!;
+  const pinned = store.createMission({ ...base, intent: "pending", inputs: [report],
+    inputFilter: { filterId: filter.filterId, revision: filter.revision, refs: [report] } });
+  const edited = store.changeFilter(productId, { action: "edit", target: filter,
+    definition: { ...filter.definition, exclude: [report] } });
+  const historical = store.createMission({ ...base, intent: "deferred", inputs: [report],
+    inputFilter: { filterId: filter.filterId, revision: filter.revision, reviewedHeadRevision: edited.revision, refs: [report] } });
+  const beforeUpdate = [pinned, historical].map(m => store.get<Mission>("mission", m.id));
+  function assertFilters(state: State) {
+    assert.deepEqual(state.productFilters, [filter, edited]);
+    for (const mission of beforeUpdate)
+      assert.deepEqual(state.missions.find(m => m.id === mission.id), mission);
+  }
   // A real local Git pin in a separate repository, invisible to the bootstrap checkout.
   git("clone", "-q", "--local", "--no-hardlinks", "--", cwd, repository);
   const dev = new Development(repository, [cwd, dir]);
@@ -193,6 +208,7 @@ test("local managed release, rejection, preflight failure, rollback and failed-b
   const address = log().findLast(e => e.phase === "verified").address;
   assert.ok((await fetch(address + "/api/projects", { method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ name: "Created after upgrade" }) })).ok);
+  assertFilters(await (await fetch(address + "/api/state")).json());
   const later = readState(db, fingerprint);
   assert.notEqual(later, initial);
   assert.ok((await fetch(address + "/api/shutdown", { method: "POST" })).ok);
@@ -254,6 +270,7 @@ test("local managed release, rejection, preflight failure, rollback and failed-b
   assert.equal(await running(rolledBack), old);
   await waitFor(rolledBack, queued, "review");
   const restored: State = await (await fetch(rolledBack + "/api/state")).json();
+  assertFilters(restored);
   const turn = restored.reviewTurns.find(r => r.id === turnId);
   assert.equal(turn?.status, "completed");
   assert.deepEqual(turn.target, target);
@@ -371,6 +388,7 @@ test("local managed release, rejection, preflight failure, rollback and failed-b
   for (let n = 0; n < 100 && (await workflowState()).step?.action === "apply"; n++) await delay(50);
   const resumed = await workflowState();
   assert.equal((await config(currentAddress)).effective.timeoutMs, 765432);
+  assertFilters(resumed.state);
   assert.equal(resumed.step?.action, "accept");
   assert.equal(resumed.mission.artifactId, null);
   assert.equal(resumed.state.runtime.current.operationId, operationId);

@@ -1,3 +1,6 @@
+import {
+  activeFilters, inspectInputFilter, matchesFilter, refKey, type FilterChange, type FilterRef, type FilterRevision,
+} from "../domain/filters.ts";
 import { conditionLabel, currentStep, defineWorkflow, dependenciesMet, type StepDefinition, type WorkflowAction, type Workflow } from "../domain/workflow.ts";
 import { advance, checkApplied, checkCompletion, decide, finishExternal, previewStopped } from "./workflow.ts";
 import type { ReleaseStatus } from "../domain/model.ts";
@@ -113,6 +116,7 @@ export class Store {
       executions: this.all("execution"),
       reviewTurns: this.all("reviewTurn"),
       products: this.all("product"),
+      productFilters: this.all("productFilter"),
       artifacts: this.all("artifact"),
       assets: this.all("asset"),
       memories: this.all("memory"),
@@ -174,11 +178,53 @@ export class Store {
       .run("asset", assetId + ":" + revision, JSON.stringify(a));
     return { assetId, revision };
   }
+  private productIndex(product: Product) {
+    const index = new Map<string, { ref: AssetRef; artifact: Artifact }>();
+    for (const id of product.artifactIds) {
+      const artifact = this.get<Artifact>("artifact", id);
+      for (const ref of artifact.refs) index.set(refKey(ref), { ref, artifact });
+    }
+    return index;
+  }
   productRefs(projectId: string): AssetRef[] {
     const p = this.get<Project>("project", projectId);
-    return this.get<Product>("product", p.productId).artifactIds.flatMap(
-      (a) => this.get<Artifact>("artifact", a).refs,
-    );
+    const index = this.productIndex(this.get("product", p.productId));
+    return [...index.values()].map(row => row.ref);
+  }
+  private checkedFilter(productId: string, target: FilterRef) {
+    const filter = activeFilters(this.all("productFilter"), productId)
+      .find(f => f.filterId === target.filterId && f.revision === target.revision);
+    if (!filter) throw new TargetConflict("Filter が変更または削除されました。対象を再確認してください。");
+    return filter;
+  }
+  changeFilter(productId: string, change: FilterChange): FilterRevision {
+    return this.atomic(() => {
+      const product = this.get<Product>("product", productId);
+      const previous = change.action === "create" ? undefined : this.checkedFilter(productId, change.target);
+      const definition = change.action === "delete" ? previous!.definition : change.definition;
+      if (change.action !== "delete") {
+        const index = this.productIndex(product);
+        const seen = new Set<string>();
+        for (const ref of [...definition.include, ...definition.exclude]) {
+          const key = refKey(ref);
+          if (seen.has(key)) throw new Error("追加・除外する Revision が重複しています。");
+          if (!index.has(key)) throw new Error("この Product に存在しない Revision です。");
+          this.asset(ref);
+          seen.add(key);
+        }
+        const c = definition.conditions;
+        if (c?.missionId && ![...index.values()].some(row => row.artifact.missionId === c.missionId))
+          throw new Error("この Product の生成元 Mission を指定してください。");
+        if (c?.agentId) this.get<Agent>("agent", c.agentId);
+      }
+      const record: FilterRevision = {
+        productId, filterId: previous?.filterId ?? id(), revision: (previous?.revision ?? 0) + 1,
+        definition, deleted: change.action === "delete", createdAt: now(),
+      };
+      this.db.prepare("INSERT INTO records VALUES('productFilter',?,?)")
+        .run(record.filterId + ":" + record.revision, JSON.stringify(record));
+      return record;
+    });
   }
   createMission(
     input: Pick<
@@ -192,23 +238,36 @@ export class Store {
       | "workflow"
       | "intent"
       | "inputs"
+      | "inputFilter"
       | "development"
     > & { steps?: StepDefinition[] },
   ): Mission {
     return this.atomic(() => {
-      this.get<Project>("project", input.projectId);
+      const project = this.get<Project>("project", input.projectId);
       const agent = this.get<Agent>("agent", input.agentId);
       if (input.development && agent.harness !== "codex")
         throw new Error("開発 Mission には Codex が必要です。");
-      const allowed = new Set(
-        this.productRefs(input.projectId).map(
-          (r) => r.assetId + ":" + r.revision,
-        ),
-      );
-      for (const r of input.inputs) {
-        if (!allowed.has(r.assetId + ":" + r.revision))
-          throw new Error("Input is not in this Product");
-        this.asset(r);
+      const index = this.productIndex(this.get("product", project.productId));
+      const selected = new Set<string>();
+      for (const ref of input.inputs) {
+        const key = refKey(ref);
+        if (selected.has(key)) throw new Error("Inputs に同一 Revision が重複しています。");
+        if (!index.has(key)) throw new Error("Input is not in this Product");
+        this.asset(ref);
+        selected.add(key);
+      }
+      if (input.inputFilter) {
+        const { source, stale } = inspectInputFilter(this.all("productFilter"), project.productId, input.inputFilter);
+        if (stale || !source) throw new TargetConflict("出力フィルタの定義版と入力対象を再確認してください。");
+        const matches = matchesFilter(source.definition);
+        for (const ref of input.inputFilter.refs) {
+          const key = refKey(ref);
+          if (!selected.delete(key)) throw new Error("Filter からの選択と Inputs が一致しません。");
+          const { artifact } = index.get(key)!;
+          const mission = this.get<Mission>("mission", artifact.missionId);
+          if (!matches({ ref, artifact, mission, asset: this.asset(ref) }))
+            throw new Error("Filter の対象外の Revision です。");
+        }
       }
       const { steps, ...fields } = input;
       const m: Mission = {

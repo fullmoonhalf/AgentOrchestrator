@@ -13,6 +13,26 @@ import { Engine } from "./engine.ts";
 const short = z.string().trim().min(1).max(160);
 const long = z.string().max(50000);
 const ref = z.object({ assetId: short, revision: z.number().int().positive() });
+const filterRef = z.strictObject({ filterId: short, revision: z.number().int().positive() });
+const filterDefinition = z.strictObject({
+  name: short,
+  description: z.string().max(4000).default(""),
+  conditions: z.strictObject({
+    outcome: z.enum(["accepted", "rejected", "cancelled"]).optional(),
+    missionId: short.optional(),
+    agentId: short.optional(),
+    kind: z.enum(["report", "log", "memory"]).optional(),
+    nameContains: z.string().trim().max(320).optional(),
+    decisionOutputOnly: z.boolean().optional(),
+  }).nullable(),
+  include: z.array(ref).default([]),
+  exclude: z.array(ref).default([]),
+});
+const filterChange = z.discriminatedUnion("action", [
+  z.strictObject({ action: z.literal("create"), definition: filterDefinition }),
+  z.strictObject({ action: z.literal("edit"), target: filterRef, definition: filterDefinition }),
+  z.strictObject({ action: z.literal("delete"), target: filterRef }),
+]);
 const sha = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
 const delivery = {
   artifactId: short, missionId: short, executionId: short,
@@ -172,6 +192,10 @@ export function makeApi(
       .parse(req.body);
     return store.createProject(x.name, x.description);
   });
+  app.post("/api/products/:id/filters", req => {
+    const { id } = z.object({ id: short }).parse(req.params);
+    return store.changeFilter(id, filterChange.parse(req.body));
+  });
   app.post("/api/agents", (req) => {
     const x = z
       .object({
@@ -196,6 +220,10 @@ export function makeApi(
         intent: intent.default("pending"),
         development: z.strictObject({ base: sha }).optional(),
         inputs: z.array(ref).max(100).default([]),
+        inputFilter: filterRef.extend({
+          reviewedHeadRevision: z.number().int().positive().optional(),
+          refs: z.array(ref).max(100),
+        }).optional(),
       })
       .parse(req.body);
     const runtime = store.releases?.();

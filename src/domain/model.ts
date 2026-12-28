@@ -40,6 +40,7 @@ export interface Mission {
   status: MissionStatus;
   origin: "human" | "agent";
   inputs: AssetRef[];
+  inputFilter?: import("./filters.ts").InputFilter;
   artifactId: string | null;
   createdAt: string;
   updatedAt: string;
@@ -139,6 +140,7 @@ export interface State {
   executions: Execution[];
   reviewTurns: ReviewTurn[];
   products: Product[];
+  productFilters: import("./filters.ts").FilterRevision[];
   artifacts: Artifact[];
   assets: Asset[];
   memories: Memory[];

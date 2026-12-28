@@ -31,6 +31,9 @@ import { DecisionControls } from "./DecisionControls.tsx";
 import { Environment, type Related } from "./Environment.tsx";
 import { Releases, Workspaces } from "./Releases.tsx";
 import type { ReleaseStatus } from "../domain/model.ts";
+import { ProductFilters } from "./ProductFilters.tsx";
+import { InputFilterSummary, InputPicker, checkedSelection, type Selection } from "./InputPicker.tsx";
+import { refKey } from "../domain/filters.ts";
 import "./style.css";
 
 declare const __BUILD_ID__: string;
@@ -56,6 +59,7 @@ const empty: Snapshot = {
   executions: [],
   reviewTurns: [],
   products: [],
+  productFilters: [],
   artifacts: [],
   assets: [],
   memories: [],
@@ -157,7 +161,9 @@ function App() {
       const next = await req("/state");
       if (request < polls.current.applied) return;
       polls.current.applied = request;
-      if (next.runtime?.apiVersion !== 3 ||
+      // A read-only preview can be served by the pre-filter release's worker.
+      if (next.runtime?.preview && next.productFilters === undefined) next.productFilters = [];
+      if (next.runtime?.apiVersion !== 3 || !Array.isArray(next.productFilters) ||
           (import.meta.env.PROD && next.runtime.buildId !== __BUILD_ID__)) {
         setIncompatible(true);
         return;
@@ -527,6 +533,17 @@ function App() {
                         <label>Workflow requirements</label>
                         <p>{mission.workflow || "未指定"}</p>
                       </div>
+                      {(mission.inputs.length > 0 || mission.inputFilter) && <div className="field-view">
+                        <label>Inputs · {mission.inputs.length} 件</label>
+                        {mission.inputFilter && <InputFilterSummary state={s} productId={project(mission.projectId)?.productId ?? ""}
+                          pin={mission.inputFilter}/>}
+                        {mission.inputs.map(r => <button key={refKey(r)} className="asset-row" onClick={() => setAsset(r)}>
+                          <BookOpen size={16}/>
+                          <span>{findAsset(r)?.name ?? r.assetId} · Rev.{r.revision}
+                            <small>{mission.inputFilter?.refs.some(v => refKey(v) === refKey(r)) ? "入力フィルタ" : "直接"} · {r.assetId}</small>
+                          </span>
+                        </button>)}
+                      </div>}
                       <WorkflowProgress mission={mission} />
                       <h3>Task graph</h3>
                       <div className="task-stack">
@@ -698,6 +715,7 @@ function App() {
                       {p.artifactIds.length} Artifacts
                     </span>
                   </div>
+                  <ProductFilters state={s} product={p} disabled={busy || !connected || s.draining} action={action}/>
                   {p.artifactIds.length === 0 && (
                     <p className="muted">
                       Missionの成果確認後にArtifactが登録されます。
@@ -810,6 +828,7 @@ function App() {
       {modal && (
         <CreateModal
           kind={modal}
+          notice={notice}
           state={s}
           close={() => setModal(null)}
           submit={async (path, body) => {
@@ -845,11 +864,13 @@ function App() {
   );
 }
 function CreateModal({
+  notice,
   kind,
   state,
   close,
   submit,
 }: {
+  notice: string;
   kind: "mission" | "agent" | "project";
   state: Snapshot;
   close: () => void;
@@ -859,22 +880,17 @@ function CreateModal({
     [agentId, setAgentId] = useState(state.agents[0]?.id ?? ""),
     [development, setDevelopment] = useState(false),
     [steps, setSteps] = useState<StepDefinition[]>(),
-    [refs, setRefs] = useState<AssetRef[]>([]),
+    [selection, setSelection] = useState<Selection>({ inputs: [] }),
+    [attempted, setAttempted] = useState(false),
     [sending, setSending] = useState(false);
-  const product = state.products.find((p) => p.projectId === projectId),
-    artifacts = state.artifacts.filter((a) =>
-      product?.artifactIds.includes(a.id),
-    ),
-    available = artifacts
-      .flatMap((a) => a.refs)
-      .filter(
-        (r, i, arr) =>
-          arr.findIndex(
-            (v) => v.assetId === r.assetId && v.revision === r.revision,
-          ) === i,
-      );
+  const project = state.projects.find(p => p.id === projectId);
+  const product = state.products.find(p => p.id === project?.productId);
+  const blocked = kind === "mission" && (!product || checkedSelection(state, product, selection).stale ||
+    selection.inputs.length > 100);
   async function handle(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    if (blocked || sending) return;
+    setAttempted(true);
     setSending(true);
     const { base, ...f } = Object.fromEntries(new FormData(e.currentTarget));
     try {
@@ -885,7 +901,7 @@ function CreateModal({
             : kind === "agent"
               ? "agents"
               : "projects"),
-        kind === "mission" ? { ...f, steps, inputs: refs, development: development ? { base } : undefined } : f,
+        kind === "mission" ? { ...f, steps, ...selection, development: development ? { base } : undefined } : f,
       );
     } finally {
       setSending(false);
@@ -929,7 +945,7 @@ function CreateModal({
                   value={projectId}
                   onChange={(e) => {
                     setProjectId(e.target.value);
-                    setRefs([]);
+                    setSelection({ inputs: [] });
                   }}
                   required
                 >
@@ -994,42 +1010,7 @@ function CreateModal({
                 <option value="deferred">やらなくてもいい</option>
               </select>
             </label>
-            <label>Inputs — 固定Revisionを選択</label>
-            {available.length ? (
-              available.map((r) => {
-                const a = state.assets.find(
-                  (a) => a.assetId === r.assetId && a.revision === r.revision,
-                );
-                const checked = refs.some(
-                  (v) => v.assetId === r.assetId && v.revision === r.revision,
-                );
-                return (
-                  <label
-                    className="checkbox-row"
-                    key={r.assetId + ":" + r.revision}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() =>
-                        setRefs(
-                          checked
-                            ? refs.filter(
-                                (v) =>
-                                  v.assetId !== r.assetId ||
-                                  v.revision !== r.revision,
-                              )
-                            : [...refs, r],
-                        )
-                      }
-                    />
-                    {a?.name} / Rev.{r.revision}
-                  </label>
-                );
-              })
-            ) : (
-              <small>登録済みのArtifactはありません。</small>
-            )}
+            {product && <InputPicker state={state} product={product} selection={selection} change={setSelection}/>}
           </>
         ) : (
           <>
@@ -1059,11 +1040,12 @@ function CreateModal({
             )}
           </>
         )}
+        {attempted && !sending && notice && <small role="alert">{notice}</small>}
         <div className="actions end">
           <button type="button" className="btn" onClick={close}>
             キャンセル
           </button>
-          <button className="btn primary" disabled={sending} type="submit">
+          <button className="btn primary" disabled={sending || blocked} type="submit">
             {sending ? "作成中…" : "作成する"}
           </button>
         </div>

@@ -32,6 +32,23 @@ New Mission の Workflow から、従来の単一 Task、調査・分析・報�
 
 実行中の中断は可能。中断・異常終了後は自動再試行しない。外部操作の成否を確かめて明示的に再試行する。
 
+### Product Filter と固定 Inputs
+
+**出力フィルタ**は Product のどの Asset Revision を候補にするかを定義する。編集のたびに定義版を追加する。**入力フィルタ**は Mission ごとに、使用した出力フィルタの ID・定義版・そこから選んだ固定 Revision を記録する。実行時は発行済みの `inputs` のみを入力として読み、抽出条件を再評価しない。
+
+1. Products で対象 Product の「新規 Filter」を開き、名称・説明を入力する。Artifact の採否、生成元 Mission・Agent、Asset 種別、Asset 名の部分一致（大文字小文字を区別しない）を組み合わせられる。指定した条件のすべてに一致する Revision が対象になる。条件が空なら全件、「手動追加のみ」なら手動指定した分だけを抽出する。
+2. 「採用」は Artifact 単位の判断であり、差し戻し前の報告やログも含む。採用された報告だけが必要なときは「採用」と「判断対象の報告だけに絞る」を併用する。判断対象の記録がない旧 Artifact の報告はこの絞り込みから外れる。
+3. プレビューの「全件から追加・除外を設定」で、同じ Asset でも Revision ごとに条件を上書きできる。「自動」で手動指定を解除する。保存後は編集・複製・削除と変更履歴の参照が可能。複製は表示した定義を新しい ID で保存する。編集と削除は確認した定義 Revision に対して行い、削除後も履歴を残す。
+4. 条件付きの定義は、過去の定義版を使う場合も現在の Product から抽出する。候補自体を保存時点の一覧に限定したいときは「抽出結果を固定する」でプレビューを「手動追加のみ」に変換して保存する。後から追加された Artifact はこの一覧に入らない。
+5. New Mission の Inputs で保存済みの出力フィルタを一つ、定義版を明示して選ぶ。現行版と過去の定義版から選択できる。抽出結果を個別または一括で選択・解除し、結果外の Revision も直接追加できる。別の定義に切り替えると直接選択だけが残り、Project を変えると全選択が外れる。選択済み一覧で合計 100 件以内にして発行する。新着 Artifact は自動選択されない。
+6. 作成中に定義が変更されたら、選択済み Inputs を確認して旧版を維持するか、別の版を選んで選択し直す。再編集されたら再度確認が必要。削除済みフィルタは新規発行に利用できない。発行済みの Mission 詳細では削除後も当時の定義と各入力の選択元を確認できる。
+
+API では `GET /api/state` の `productFilters` が追記順の定義履歴。 `POST /api/products/:id/filters`（Product ID）に `action` として `create`・`edit`・`delete` を送る。作成・編集には `definition`、編集・削除には確認済みの `target: {filterId, revision}` が必要。型は [filters.ts](src/domain/filters.ts) を参照。
+
+`POST /api/missions` は従来の固定 `inputs` 全件に加え、Filter 利用時に `inputFilter: {filterId, revision, refs}` を指定する。`revision` は使用する定義版で、省略や latest は不可。`refs` は Filter 経由で選んだ `inputs` の部分集合。重複、対象外の Revision、他 Product の入力は拒否する。
+
+旧版の利用時には確認した現行版も `reviewedHeadRevision` に指定する。例えば現行 Rev.3 を確認して Rev.1 で抽出する場合は `revision: 1, reviewedHeadRevision: 3`。照合に使う現行版は省略時に `revision` と同じ値を要求する。定義の競合や削除時は HTTP 409。保存は DB v1 の records に `productFilter` を追加し、既存レコードの補完は行わない。通常のセーブ・移管に履歴を含む。
+
 ### 成果確認中の質疑応答
 
 1. Inbox または Missions から成果確認待ちの Mission を開く。成果案の下の「質問を送信」で説明や検証結果の根拠を尋ねる。Demo は引用を含む定型応答。Codex は報告に書かれた内容を説明し、テストの再実行は行わない。
@@ -144,6 +161,6 @@ Settings で現在の有効値、保存値、反映時期と変更履歴（直�
 
 ## 初期実装の対象外
 
-複数 Worker・並行実行、自律的 Mission 発見、Workflow の自動分解・条件分岐、外部サービス/ファイルの Version adapter、保存可能な Filter 定義、実ファイルや Git revision の Asset 化、Agent の skill/plugin/MCP 管理、自動的な記憶要約、利用量/費用の集計と予算停止、権限外リソースの個別承認と相談、実行中の双方向修正指示、認証付きのリモート UI、自動 DB 巻き戻し、Updater 自身の自動更新。現在は単一 Worker で工程を順に実行する。Updater とプレビューはそれぞれ専用プロセスを使う。
+複数 Worker・並行実行、自律的 Mission 発見、Workflow の自動分解・条件分岐、外部サービス/ファイルの Version adapter、実ファイルや Git revision の Asset 化、Agent の skill/plugin/MCP 管理、自動的な記憶要約、利用量/費用の集計と予算停止、権限外リソースの個別承認と相談、実行中の双方向修正指示、認証付きのリモート UI、自動 DB 巻き戻し、Updater 自身の自動更新。現在は単一 Worker で工程を順に実行する。Updater とプレビューはそれぞれ専用プロセスを使う。
 
 ローカルの利用者を信頼する実験的実装。外部公開しないこと。ログには入力やモデルの出力が含まれる可能性があるため、機密情報を含むデータを保存する際は注意。Asset の変更禁止はアプリケーションレベルでの保証であり、DB の直接操作に対する耐改ざん性はない。
