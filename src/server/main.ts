@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Development } from "./git.ts";
 import { releaseStatus } from "../updater/history.ts";
-import type { ApplyRequest } from "../domain/model.ts";
+import type { UpdateRequest } from "../domain/model.ts";
 import { resolve, join } from "node:path";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { once } from "node:events";
@@ -15,14 +15,16 @@ import fastifyStatic from "@fastify/static";
 // A release without this handshake only ever sees a disposable directory.
 const commit = process.env.ORCH_MANAGED_COMMIT;
 let webApply = false;
+let workflowApply = false;
 let dir = resolve(process.env.ORCH_DATA_DIR || "data");
 if (commit) {
   if (!process.send) throw new Error("Updater IPC required");
-  process.send({ type: "hello", protocol: 1 });
+  process.send({ type: "hello", protocol: 1, workflowVersion: 1 });
   const [config] = await once(process, "message");
   if (config?.type !== "open") throw new Error("Expected updater configuration");
   dir = config.dir;
   webApply = config.webApply === true;
+  workflowApply = config.workflowApply === true;
   process.env.ORCH_DATA_DIR = dir;
   delete process.env.ORCH_MANAGED_COMMIT;
 }
@@ -32,8 +34,8 @@ if (!commit && existsSync(join(dir, "updates", "current.json")))
   throw new Error("Managed database: use pnpm managed");
 const dbPath = join(dir, "state.sqlite");
 if (commit) readState(dbPath, fingerprint);
-const store = new Store(dbPath);
-if (!commit) store.recover();
+const releases = () => ({ ...releaseStatus(dir, commit, webApply && Boolean(development)), workflowApply });
+const store = new Store(dbPath, releases);
 const enabled = process.env.ORCH_CODEX_ENABLED === "1",
   write = process.env.ORCH_CODEX_WRITE === "1";
 const workspace = resolve(process.env.ORCH_CODEX_WORKSPACE || process.cwd());
@@ -42,6 +44,7 @@ if (write && (!enabled || !process.env.ORCH_CODEX_WORKSPACE))
     "Workspace-write requires enabling Codex and an explicit ORCH_CODEX_WORKSPACE",
   );
 const development = write ? new Development(workspace, [dir, process.cwd()]) : undefined;
+if (!commit) store.recover();
 const engine = new Engine(store, {
   demo: new DemoHarness(),
   codex: new CodexHarness({
@@ -89,7 +92,7 @@ function save() {
     });
   return saving;
 }
-function requestApply(request: ApplyRequest) {
+function requestApply(request: UpdateRequest) {
   return new Promise<void>((resolve, reject) => {
     const id = randomUUID();
     const timer = setTimeout(unknown, 30000);
@@ -124,9 +127,9 @@ const app = makeApi(
     worker: "local",
     version: "0.1.0",
     buildId,
-    apiVersion: 2,
+    apiVersion: 3,
     remote: development?.remote(),
-    ...releaseStatus(dir, commit, webApply && Boolean(development)),
+    ...releases(),
   }),
   () => void shutdown(),
   webApply ? requestApply : undefined,
@@ -157,6 +160,7 @@ try {
 }
 const poll = setInterval(() => {
   try {
+    if (!engine.draining) store.reconcileUpdates();
     engine.tick();
   } catch (e) {
     console.error("Scheduler", e);

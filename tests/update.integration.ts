@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
+import { currentStep, software } from "../src/domain/workflow.ts";
 import { decisionTarget, type Mission, type State } from "../src/domain/model.ts";
 import { Development } from "../src/server/git.ts";
 import { Store } from "../src/server/store.ts";
@@ -83,6 +84,20 @@ test("local managed release, rejection, preflight failure, rollback and failed-b
     decisionTarget(store.get<Mission>("mission", codeMission.id), store.snapshot())!);
   const request = { from: old, approval: "apply", missionId: codeMission.id, artifactId: artifact.id,
     executionId: execution.id, output, commit: webCommit };
+  // Stage a second candidate with fixture reports. No CLI or model invocation.
+  const flowMission = store.createMission({ ...base, agentId: codeMission.agentId,
+    title: "Workflow fixture", development: dev.pin(webCommit), steps: software });
+  const implement = store.queued()!;
+  const impl = store.start(implement);
+  const tree = dev.prepare(store, flowMission, implement, impl);
+  appendFileSync(join(tree.cwd, "index.html"), "\n<!-- pinned preview fixture -->\n");
+  const candidate = dev.finish(tree);
+  store.success(impl, "Fixture implementation", candidate);
+  const verification = store.queued()!;
+  const verifying = store.start(verification);
+  const verifyTree = dev.prepare(store, store.get("mission", flowMission.id), verification, verifying);
+  assert.equal(dev.verified(verifyTree), candidate);
+  store.success(verifying, "Fixture verification\nVERIFIED", candidate);
   const initial = fingerprint(store.db);
   store.close();
 
@@ -293,9 +308,65 @@ test("local managed release, rejection, preflight failure, rollback and failed-b
   assert.equal(afterRestart.runtime.managed, true);
   assert.equal(afterRestart.runtime.commit, webCommit);
   assert.equal(afterRestart.runtime.current.artifactId, artifact.id);
+  // The new authority is distinct from the finalized Artifact path above.
+  let currentAddress = log().at(-1).address;
+  const workflowState = async () => {
+    const state = await (await fetch(currentAddress + "/api/state")).json();
+    const mission = state.missions.find((m: Mission) => m.id === flowMission.id) as Mission;
+    return { mission, target: decisionTarget(mission, state), step: currentStep(mission), state };
+  };
+  async function operate(action: string, status = 200) {
+    const { step, target, state } = await workflowState();
+    const body = action === "finalize" ? { target, outcome: "accepted" } : {
+      stepId: step!.id, target, action, commit: candidate, from: state.runtime.commit,
+      previousId: state.runtime.updates.at(-1)?.id ?? null,
+    };
+    const response = await fetch(currentAddress + "/api/missions/" + flowMission.id +
+      (action === "finalize" ? "/finalize" : "/workflow"), {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+        signal: AbortSignal.timeout(action === "stop" ? 15000 : 130000),
+      });
+    const result = await response.json();
+    assert.equal(response.status, status, action + " " + JSON.stringify(result));
+    return result;
+  }
+  await operate("confirm");
+  const preview = await operate("start");
+  assert.notEqual(preview.url, currentAddress);
+  assert.notEqual(preview.dataDir, dir);
+  assert.match(await (await fetch(preview.url)).text(), /pinned preview fixture/);
+  const isolated = await (await fetch(preview.url + "/api/state")).json();
+  assert.equal(isolated.runtime.commit, candidate);
+  assert.equal(isolated.runtime.preview, true);
+  assert.equal(isolated.executions.length, 0);
+  assert.equal(isolated.memories.length, 0);
+  assert.equal((await fetch(preview.url + "/api/shutdown", { method: "POST" })).status, 403);
+  await operate("confirm", 409);
+  await operate("stop");
+  await assert.rejects(fetch(preview.url));
+  await operate("confirm");
+  await operate("approve");
+  await operate("finalize", 409);
+  const { operationId } = await operate("apply", 202);
+  await restartedUpdater.until('"phase":"succeeded"');
+  currentAddress = log().findLast(e => e.phase === "verified").address;
+  for (let n = 0; n < 100 && (await workflowState()).step?.action === "apply"; n++) await delay(50);
+  const resumed = await workflowState();
+  assert.equal(resumed.step?.action, "accept");
+  assert.equal(resumed.mission.artifactId, null);
+  assert.equal(resumed.state.runtime.current.operationId, operationId);
+  assert.equal(resumed.state.runtime.current.commit, candidate);
+  assert.equal(resumed.state.runtime.current.artifactId, undefined);
+  await operate("finalize", 409);
+  await operate("confirm");
+  const finalized = await operate("finalize");
+  assert.equal(finalized.git.commit, candidate);
+  assert.equal(finalized.decisionTarget.executionId, verifying.id);
+  assert.equal((await workflowState()).state.artifacts.length, 3);
   restartedUpdater.send("quit");
   assert.equal(await restartedUpdater.exit, 0);
-  assert.equal(readState(db, fingerprint), beforeFailure);
+  assert.notEqual(readState(db, fingerprint), beforeFailure);
+  console.log("Workflow preview, managed switch and acceptance", { candidate, operationId });
   console.log("Fixture commits", { old, next, broken, fails, buildFailure, webCommit });
   rmSync(temp, { recursive: true, force: true });
 });

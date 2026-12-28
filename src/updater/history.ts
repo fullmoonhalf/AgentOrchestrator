@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Delivery, ReleaseStatus, UpdateEvent } from "../domain/model.ts";
+import type { ReleaseStatus, UpdateEvent } from "../domain/model.ts";
 
 export function releaseStatus(dir: string, commit: string | undefined, managed: boolean): ReleaseStatus {
   if (!commit) return { managed: false, updates: [] };
@@ -8,7 +8,7 @@ export function releaseStatus(dir: string, commit: string | undefined, managed: 
   try {
     const path = join(dir, "updates");
     const state = JSON.parse(readFileSync(join(path, "current.json"), "utf8"));
-    const current: Delivery | undefined = state.current.delivery;
+    const current: ReleaseStatus["current"] = state.current.delivery;
     // Older journals may only attach evidence to the requested/approved entries.
     // Join on operation ID only. Never match a Mission by timestamp or SHA.
     const operations = new Map<string, UpdateEvent>();

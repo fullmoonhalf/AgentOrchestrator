@@ -34,6 +34,7 @@ export interface Mission {
   currentState: string;
   desiredState: string;
   workflow: string;
+  flow?: import("./workflow.ts").Workflow;
   intent: Intent;
   development?: { base: string; repository: string };
   status: MissionStatus;
@@ -47,6 +48,8 @@ export interface Mission {
   outcome: string | null;
 }
 export interface Task {
+  stepId?: string;
+  actor?: "Agent" | "System" | "Human";
   id: string;
   missionId: string;
   objective: string;
@@ -56,6 +59,10 @@ export interface Task {
   createdAt: string;
 }
 export interface Execution {
+  target?: DecisionTarget;
+  commit?: string;
+  release?: { from: string; previousId: string | null };
+  note?: string;
   id: string;
   taskId: string;
   missionId: string;
@@ -147,12 +154,14 @@ export function decisionTarget(
   m: Mission,
   state: Pick<State, "tasks" | "executions">,
 ): DecisionTarget | null {
-  const t = state.tasks.findLast((t) => t.missionId === m.id);
+  const result = m.status === "review" && m.flow?.result;
+  const t = state.tasks.findLast((t) => t.missionId === m.id && (!result || t.id === result.taskId));
   if (!t || m.artifactId) return null;
   const base = { taskId: t.id, version: m.version ?? 0 };
   if (m.status === "queued" && t.status === "queued")
     return { ...base, status: m.status, executionId: null, output: null };
-  const e = state.executions.findLast((e) => e.missionId === m.id);
+  const e = state.executions.findLast((e) => e.missionId === m.id && (!result || e.id === result.executionId));
+  if (result && (t.output?.assetId !== result.output.assetId || t.output.revision !== result.output.revision)) return null;
   if (!e || e.taskId !== t.id) return null;
   if (
     (m.status === "review" &&
@@ -220,6 +229,13 @@ export interface ApplyRequest extends Delivery {
   previousId: string | null;
 }
 
+export interface WorkflowDelivery extends Omit<Delivery, "artifactId"> {
+  approvalId: string;
+  operationId: string;
+  artifactId?: never;
+}
+export type UpdateRequest = ApplyRequest | (WorkflowDelivery & Pick<ApplyRequest, "from" | "previousId" | "approval">);
+
 export interface UpdateEvent {
   at: string;
   id: string;
@@ -235,7 +251,8 @@ export interface UpdateEvent {
 
 export interface ReleaseStatus {
   commit?: string;
-  current?: Delivery;
+  current?: Delivery | WorkflowDelivery;
+  workflowApply?: boolean;
   updates: UpdateEvent[];
   managed: boolean;
   historyError?: string;

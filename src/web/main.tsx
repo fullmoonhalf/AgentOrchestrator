@@ -26,6 +26,8 @@ import {
   X,
 } from "lucide-react";
 import type { State, Mission, AssetRef, Intent } from "../domain/model.ts";
+import { WorkflowEditor, WorkflowProgress } from "./Workflow.tsx";
+import { currentStep, type StepDefinition } from "../domain/workflow.ts";
 import { DecisionControls } from "./DecisionControls.tsx";
 import { Releases, Workspaces } from "./Releases.tsx";
 import type { ReleaseStatus } from "../domain/model.ts";
@@ -34,6 +36,7 @@ import "./style.css";
 declare const __BUILD_ID__: string;
 
 type Runtime = ReleaseStatus & {
+  preview?: boolean;
   lastSave: string | null;
   codexEnabled: boolean;
   codexWrite: boolean;
@@ -111,6 +114,13 @@ type Tab = (typeof tabs)[number][0];
 function Pill({ label }: { label: string }) {
   return <span className={"pill " + label}>{labels[label] || label}</span>;
 }
+function missionLabel(m: Mission) {
+  if (!m.flow || m.status !== "review") return m.status;
+  const s = currentStep(m);
+  if (s?.status === "running") return "running";
+  if (s?.status === "failed" || s?.status === "interrupted") return "blocked";
+  return s ? "pending" : "review";
+}
 function decisionLabel(artifact: State["artifacts"][number], ref: AssetRef) {
   const output = artifact.decisionTarget?.output;
   return output?.assetId === ref.assetId && output.revision === ref.revision
@@ -125,11 +135,12 @@ function App() {
     [notice, setNotice] = useState(""),
     [incompatible, setIncompatible] = useState(false),
     [connected, setConnected] = useState(false),
-    [busy, setBusy] = useState(false),
+    [submitting, setBusy] = useState(false),
     [mLogs, setMLogs] = useState<State["events"]>([]),
     [asset, setAsset] = useState<AssetRef | null>(null),
     [detailTab, setDetailTab] = useState<"summary" | "logs">("summary"),
     [intentFilter, setIntentFilter] = useState<string>("all");
+  const busy = submitting || !!s.runtime.preview;
   // A late poll must not undo a newer snapshot or remount a review form.
   const polls = useRef({ sent: 0, applied: 0 });
   const load = async () => {
@@ -138,7 +149,7 @@ function App() {
       const next = await req("/state");
       if (request < polls.current.applied) return;
       polls.current.applied = request;
-      if (next.runtime?.apiVersion !== 2 ||
+      if (next.runtime?.apiVersion !== 3 ||
           (import.meta.env.PROD && next.runtime.buildId !== __BUILD_ID__)) {
         setIncompatible(true);
         return;
@@ -204,10 +215,10 @@ function App() {
         (a) => a.assetId === r.assetId && a.revision === r.revision,
       );
   const count = (status: string) =>
-    s.missions.filter((m) => m.status === status).length;
+    s.missions.filter((m) => missionLabel(m) === status).length;
   const inbox = s.missions.filter(
     (m) =>
-      m.status === "review" ||
+      (m.status === "review" && currentStep(m)?.status !== "running") ||
       m.status === "blocked" ||
       (m.status === "queued" && m.intent === "pending"),
   );
@@ -230,10 +241,10 @@ function App() {
             <div className="mission-text">
               <strong>{m.title}</strong>
               <small>
-                {project(m.projectId)?.name} · {agent(m.agentId)?.name}
+                {project(m.projectId)?.name} · {agent(m.agentId)?.name} {currentStep(m)?.objective}
               </small>
             </div>
-            <Pill label={m.status} />
+            <Pill label={missionLabel(m)} />
             <ChevronRight size={16} className="muted" />
           </button>
         ))}
@@ -313,6 +324,7 @@ function App() {
           </div>
         </header>
         <div className="content">
+          {s.runtime.preview && <div className="notice">読み取り専用プレビュー · Scheduler 停止中 · {s.runtime.commit}</div>}
           {(!connected || s.draining) && <div role="status" className="notice">
             {s.draining ? "起動または停止処理中です。" : "接続を確認しています。"}
             更新中は自動で再接続します。操作は再送せず、履歴を確認してください。
@@ -472,7 +484,7 @@ function App() {
                     </div>
                     <h2>{mission.title}</h2>
                     <div className="flex">
-                      <Pill label={mission.status} />
+                      <Pill label={missionLabel(mission)} />
                       <Pill label={mission.intent} />
                       {mission.outcome && <Pill label={mission.outcome} />}
                     </div>
@@ -506,6 +518,7 @@ function App() {
                         <label>Workflow requirements</label>
                         <p>{mission.workflow || "未指定"}</p>
                       </div>
+                      <WorkflowProgress mission={mission} />
                       <h3>Task graph</h3>
                       <div className="task-stack">
                         {s.tasks
@@ -847,6 +860,7 @@ function CreateModal({
   const [projectId, setProjectId] = useState(state.projects[0]?.id || ""),
     [agentId, setAgentId] = useState(state.agents[0]?.id ?? ""),
     [development, setDevelopment] = useState(false),
+    [steps, setSteps] = useState<StepDefinition[]>(),
     [refs, setRefs] = useState<AssetRef[]>([]),
     [sending, setSending] = useState(false);
   const product = state.products.find((p) => p.projectId === projectId),
@@ -873,7 +887,7 @@ function CreateModal({
             : kind === "agent"
               ? "agents"
               : "projects"),
-        kind === "mission" ? { ...f, inputs: refs, development: development ? { base } : undefined } : f,
+        kind === "mission" ? { ...f, steps, inputs: refs, development: development ? { base } : undefined } : f,
       );
     } finally {
       setSending(false);
@@ -930,7 +944,7 @@ function CreateModal({
               </label>
               <label>
                 Agent
-                <select name="agentId" required value={agentId} onChange={e => { setAgentId(e.target.value); setDevelopment(false); }}>
+                <select name="agentId" required value={agentId} onChange={e => { setAgentId(e.target.value); setDevelopment(false); setSteps(undefined); }}>
                   {state.agents.map((a) => (
                     <option key={a.id} value={a.id}>
                       {a.name} ({a.harness})
@@ -941,7 +955,7 @@ function CreateModal({
             </div>
             {state.runtime.codexWrite && state.agents.find(a => a.id === agentId)?.harness === "codex" && <>
               <label className="checkbox-row">
-                <input type="checkbox" checked={development} onChange={e => setDevelopment(e.target.checked)} />
+                <input type="checkbox" checked={development} onChange={e => { setDevelopment(e.target.checked); setSteps(undefined); }} />
                 開発 Mission · 専用 Branch / Worktree で変更し、ローカルにコミットする
               </label>
               {development && <label>起点コミット（完全 SHA）
@@ -965,6 +979,7 @@ function CreateModal({
               Desired state
               <textarea name="desiredState" rows={2} />
             </label>
+            <WorkflowEditor development={development} steps={steps} change={setSteps} />
             <label>
               Workflow requirements
               <textarea

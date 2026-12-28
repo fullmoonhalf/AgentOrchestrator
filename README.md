@@ -17,7 +17,11 @@ pnpm start
 初回は Project「Agent Orchestrator」、Agent「もなか」(Demo) と「開発担当」(Codex) が作成される。
 Demo は実行系を確認するための固定出力であり、LLMによる分析は行わない。
 
-## 一周させる
+## Mission ごとの工程と完了条件
+
+New Mission の Workflow から、従来の単一 Task、調査・分析・報告・成果確認、開発用の実装から受入までを選べる。工程ごとの依存関係、担当、必須・任意、完了条件と判断履歴を保持する。設定・実行・制限は [Workflow ガイド](docs/workflows.md) を参照。自己更新を伴う場合は、先に [Updater の移行](docs/self-update.md#構造化-workflow-への移行)を確認する。
+
+## 一周させる（従来の単一 Task）
 
 1. New Mission で目的、現状、期待状態、Workflow requirements を定義する。
 2. Agent を選び、「やってほしい」にする。判断待ち・やらなくてもいいは実行しない。
@@ -110,6 +114,9 @@ DB v1 の records に workspace（Execution 単位）と push（試行単位）�
 ## 構造
 
 - `src/domain/model.ts`: ドメイン型
+- `src/domain/workflow.ts`: 工程定義、依存関係、テンプレート
+- `src/server/workflow.ts`: 工程の実行と判断、完了条件の照合
+- `src/server/preview.ts`、`src/server/preview-worker.ts`: 固定版のプレビュー
 - `src/server/store.ts`: SQLite 永続化、状態遷移、ログ、Artifact と Asset
 - `src/server/engine.ts`: スケジューラー、Execution、停止と再開
 - `src/server/harness.ts`: Demo / Codex CLI adapter
@@ -121,6 +128,6 @@ DB v1 の records に workspace（Execution 単位）と push（試行単位）�
 
 ## 初期実装の対象外
 
-複数 Worker・並行実行、自律的 Mission 発見、Workflow の自動分解と一般 DAG、外部サービス/ファイルの Version adapter、保存可能な Filter 定義、実ファイルや Git revision の Asset 化、Agent の skill/plugin/MCP 管理、自動的な記憶要約、利用量/費用の集計と予算停止、権限外リソースの個別承認と相談、実行中の双方向修正指示、認証付きのリモート UI、自動 DB 巻き戻し、Updater 自身の自動更新。現在は単一ローカルプロセス、文字列 Asset、手動フィルター（固定参照選択）、成果レビューと中断を優先した。
+複数 Worker・並行実行、自律的 Mission 発見、Workflow の自動分解・条件分岐、外部サービス/ファイルの Version adapter、保存可能な Filter 定義、実ファイルや Git revision の Asset 化、Agent の skill/plugin/MCP 管理、自動的な記憶要約、利用量/費用の集計と予算停止、権限外リソースの個別承認と相談、実行中の双方向修正指示、認証付きのリモート UI、自動 DB 巻き戻し、Updater 自身の自動更新。現在は単一 Worker で工程を順に実行する。Updater とプレビューはそれぞれ専用プロセスを使う。
 
 ローカルの利用者を信頼する実験的実装。外部公開しないこと。ログには入力やモデルの出力が含まれる可能性があるため、機密情報を含むデータを保存する際は注意。Asset の変更禁止はアプリケーションレベルでの保証であり、DB の直接操作に対する耐改ざん性はない。
