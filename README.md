@@ -82,7 +82,11 @@ DB v1 の records に workspace（Execution 単位）と push（試行単位）�
 
 ## ローカル自己更新
 
-初回導入と旧 Updater からの切替には人間の操作が必要。対応版を導入した後は同じディレクトリで `pnpm managed` を使う。通常の `pnpm start` では自己更新できない。Releases に稼働コミット、適用元の記録、更新・失敗・復旧・ロールバック履歴を表示する。元の履歴はデータディレクトリの `updates/history.jsonl` に残る。
+現在の起動方法に合わせて手順を選ぶ。初回の切替は人間が行う。
+
+- **通常起動（`pnpm start`）** → [管理起動の初回導入](docs/self-update.md#管理起動の初回導入)。通常起動のままでは自己更新できない。
+- **旧 Updater で管理中（`pnpm managed`）** → [既存の管理環境からの初回移行](docs/self-update.md#既存の管理環境からの初回移行)。旧端末で対応版を適用し、終了後に適用先で一度だけ `adopt-updater` を実行する。
+- **移行済み** → 新しい起動元（`source.cwd`）で同じ設定のまま `pnpm managed` を実行する。[Web からの更新](docs/self-update.md#web-からの更新)と履歴の確認は Releases で行う。履歴の原本はデータディレクトリの `updates/history.jsonl` に残る。
 
 ## 保存と移管
 

@@ -266,13 +266,35 @@ test("local managed release, rejection, preflight failure, rollback and failed-b
   assert.equal(await second.exit, 0);
   assert.equal(readState(db, fingerprint), beforeFailure);
   assert.deepEqual(log().filter(e => e.phase === "succeeded").map(e => e.commit), [next, old, webCommit]);
-  const newSource = log().at(-1).next.cwd;
+  const installation = () => JSON.parse(readFileSync(join(dir, "updates/current.json"), "utf8"));
+  const beforeAdoption = installation();
+  const newSource = beforeAdoption.current.cwd;
+  const priorHistory = log();
+  // Neither the original directory nor the previous SHA can authorize adoption.
+  for (const [path, pin] of [[cwd, webCommit], [newSource, old]] as const) {
+    const rejected = session("adopt-updater " + pin, path);
+    await rejected.until("Restart from original checkout without arguments");
+    assert.equal(await rejected.exit, 1);
+    assert.deepEqual(installation(), beforeAdoption);
+    assert.deepEqual(log(), priorHistory);
+  }
   const adopted = session("adopt-updater " + webCommit, newSource);
   await adopted.prompt();
   assert.equal(await running(log().at(-1).address), webCommit);
   adopted.send("quit");
   assert.equal(await adopted.exit, 0);
-  assert.equal(JSON.parse(readFileSync(join(dir, "updates/current.json"), "utf8")).source.cwd, newSource);
+  assert.deepEqual(installation(), { ...beforeAdoption, source: beforeAdoption.current });
+  assert.deepEqual(log().slice(0, priorHistory.length), priorHistory);
+  assert.equal(log()[priorHistory.length].phase, "updater-adopted");
+  assert.equal(readState(db, fingerprint), beforeFailure);
+  const restartedUpdater = session("", newSource);
+  await restartedUpdater.prompt();
+  const afterRestart = await (await fetch(log().at(-1).address + "/api/state")).json();
+  assert.equal(afterRestart.runtime.managed, true);
+  assert.equal(afterRestart.runtime.commit, webCommit);
+  assert.equal(afterRestart.runtime.current.artifactId, artifact.id);
+  restartedUpdater.send("quit");
+  assert.equal(await restartedUpdater.exit, 0);
   assert.equal(readState(db, fingerprint), beforeFailure);
   console.log("Fixture commits", { old, next, broken, fails, buildFailure, webCommit });
   rmSync(temp, { recursive: true, force: true });

@@ -1,15 +1,20 @@
 # ローカル自己更新と復旧
 
-## 初回だけ行うこと
-
 macOS の対話端末、Node.js 24、pnpm 11、ローカル Git、既存の v1 DB が前提。Updater は元のチェックアウトで動き続け、サーバーだけを別プロセスで交代する。Web UI の明示的な承認と端末からの申請は同じ Updater の切替処理を使用する。Mission の実行と採用だけでは更新を開始しない。
+
+すでに `pnpm managed` で運用している場合は [既存の管理環境からの初回移行](#既存の管理環境からの初回移行)へ進む。以下の `<…>` は山括弧ごと確認した値に置き換える。SHA はすべて小文字の完全なコミット SHA を使う。
+
+## 管理起動の初回導入
+
+対象は通常起動で運用しており、データディレクトリに `updates/current.json` と `updates/history.jsonl` がどちらもない環境。片方だけ残っている場合は初期化せず、[障害と復旧](#障害と復旧)を参照する。
 
 1. 人間が導入するコードと完全なコミット SHA を確認する。対応版をクリーンな専用チェックアウトに用意し、`pnpm install --frozen-lockfile`、`pnpm test`、`pnpm build` を実行する。元のチェックアウトと依存関係、ビルド結果は保持する。別の作業ツリーで開発する。
 2. 更新機能のない旧版からの初回切替は手動。稼働版を通常の Shutdown で終了し、実行終了、保存成功、プロセス終了を確認する。データ一式を別媒体にも保全する。旧版は新しい排他制御を認識しないため、同じ DB で並行起動しない。
-3. 元の専用チェックアウトで、既存のデータディレクトリを絶対パスで指定する。ポートや Codex 関連の設定も以前と同じ値を明示する。下の値は置き換えること。
+3. 手順1の専用チェックアウトで、既存のデータディレクトリを絶対パスで指定する。Web 反映を使う場合は、先に下記の[開発設定](#4-開発設定)を行う。初期版の SHA は手順1で確認した値を使う。
 
 ```sh
-export ORCH_DATA_DIR=/absolute/path/to/data
+export ORCH_DATA_DIR="<既存データディレクトリの絶対パス>"
+export ORCH_PORT="<従来のポート番号>"
 pnpm managed <初期版の完全SHA>
 ```
 
@@ -17,17 +22,86 @@ pnpm managed <初期版の完全SHA>
 
 ## 既存の管理環境からの初回移行
 
-旧 Updater から新サーバーを起動しただけでは Web 反映は無効。Updater の自動更新は行わない。以下は人間による初回移行の手順。
+**旧 Updater でサーバーを更新した後、起動元を一度だけ切り替える。** すでに対応版のサーバーを適用した場合は、手順1で稼働 SHA と成功記録を確認し、手順3へ進む。旧 Updater のままでは Web 反映は使えない。
 
-1. 旧版で未完了の更新や作業がないことを確認し、保存とデータ保全を行う。従来の端末手順でレビュー・採用済みの対応版を適用する。旧 Updater が読めるよう、初回だけは対象の完全 SHA を元の Git リポジトリに事前に用意する。
-2. 成功後に旧 Updater の `status` の `current.cwd` と `current.commit` を記録し、`quit` で保存と終了を確認する。新しい稼働ディレクトリを今後の Updater の起動元として保持する。
-3. その **current.cwd** に移動し、同じ絶対パスの ORCH_DATA_DIR とポート等を設定する。開発 Git リポジトリは別途 ORCH_CODEX_WORKSPACE に設定する。下記の引数は確認した値に置き換える。
+### 1. 旧 Updater 端末で移行前の状態を控える
+
+1. `status` を入力し、次の値を記録する。実行中・待機中の Task、回答生成、未完了の外部操作を確認する。起動確認後は Scheduler が再開するため、意図しない実行の懸念があれば作業を止める。`pending` があれば先に[復旧](#障害と復旧)する。
+
+   | 記録する値 | 用途 |
+   | --- | --- |
+   | `source.cwd` | 旧 Updater を起動した場所。初回の Git オブジェクトの取得先 |
+   | `current.cwd` と `current.commit` | 現時点の稼働場所と SHA。適用後に再確認する |
+   | 表示された `…/updates/history.jsonl` の場所 | `updates` の親が既存の `ORCH_DATA_DIR`。ポート等は起動設定から控える |
+
+2. Settings の「保存」で成功を確認し、該当する `saves/*.sqlite` と更新記録を別媒体に保全する。旧ディレクトリ、依存関係、ビルド、開発 Git、Worktree を残す。
+3. ローカルの `GET /api/state` の `artifacts` から、対象 Mission の `outcome` が `accepted` の **Artifact の `id`** を控える。人間が `decisionTarget.output` の Asset ID・Revision と実際のコード差分を照合し、対応版の SHA を確定する。成果案しかない場合や対応が不明な場合は進まない。旧版は Artifact と Git コミットの対応を自動検証できない。
+
+### 2. 対応版を用意し、旧 Updater で適用する
+
+別のシェルで、開発 Git と旧 `source.cwd` の双方から対象コミットが読めるか確認する。次の各行は個別に実行し、どちらも `commit` と表示されることを確認する。同じ Git の Worktree 間でオブジェクトを共有していれば取得は不要。
 
 ```sh
-pnpm managed adopt-updater <current.commitの完全SHA>
+DEV="<開発用Gitルートの絶対パス>"
+SOURCE="<旧source.cwd>"
+SHA="<レビューした対応版の完全SHA>"
+git -C "$DEV" cat-file -t "$SHA"
+git -C "$SOURCE" cat-file -t "$SHA"
 ```
 
-未完了の切替がなく、現在のパス、固定 SHA、作業ツリー、Web ビルドを検証できた場合のみ起動元を変更する。DB や履歴は初期化せず、直前の版も保持する。以降はこの新しい起動元で `pnpm managed` を使う。未対応版への切り戻し後は開発 Mission を実行・確定しないこと。旧版では開発向け制約や Workspace を認識できない。
+開発 Git に存在し、旧 `source.cwd` にだけ足りない場合は、以下でローカルから固定コミットを取得する。稼働ツリーの checkout、merge、GitHub への Push は不要。依存パッケージも事前に隔離した開発環境で用意する。Updater のインストールはオフラインで実行される。
+
+```sh
+git -C "$SOURCE" fetch --no-tags --no-write-fetch-head "$DEV" "$SHA"
+git -C "$SOURCE" cat-file -t "$SHA"
+```
+
+旧 Updater の対話端末に `apply <採用済みArtifact ID> <対応版の完全SHA>` を入力する。表示された判断対象と新旧 SHA を照合し、人間が切替を承認するときだけ `approve <対応版の完全SHA>` を入力する。同じ操作 ID の `succeeded` を待つ。失敗・中断・応答不明なら再送せず、[障害と復旧](#障害と復旧)へ進む。
+
+### 3. 対応版の稼働場所を確認して旧 Updater を終了する
+
+旧端末で再度 `status` を入力する。`pending` がなく、**適用後の `current.commit` が承認した SHA と一致**することを確認し、**適用後の `current.cwd`** と `previous` を控える。`quit` を入力し、`Shutdown save:` の保存先と正常終了を確認する。両プロセスが終了したらデータディレクトリ一式を別媒体にも保全する。同じ DB で並行起動しない。
+
+### 4. 開発設定
+
+シェルで以下を設定する。既存のポート（既定は 8787）、保存間隔、タイムアウトなどを引き継ぐ。開発用 Git は起動元、稼働先、データディレクトリと重ならず、互いに親子でもないルートを指定する。[開発 Mission の設定](../README.md#開発-mission-と-git)と Codex への書き込み許可を確認した場合のみ、次の設定で Web 反映を有効にする。
+
+```sh
+export ORCH_DATA_DIR="<既存データディレクトリの絶対パス>"
+export ORCH_PORT="<従来のポート番号>"
+export ORCH_CODEX_WORKSPACE="<開発用Gitルートの絶対パス>"
+export ORCH_CODEX_ENABLED=1
+export ORCH_CODEX_WRITE=1
+```
+
+### 5. 新しい起動元に切り替える
+
+```sh
+cd "<適用後のcurrent.cwd>"
+git rev-parse HEAD
+```
+
+移動に成功し、表示が手順3の完全 SHA と一致したら、その場所で次を一度だけ実行する。ここで依存関係の再インストールや再ビルドは行わない。
+
+```sh
+pnpm managed adopt-updater <適用後のcurrent.commitの完全SHA>
+```
+
+このコマンドはパス、SHA、作業ツリー、Web ビルドを検証し、`current.json` の `source` を `current` に切り替えてサーバーを起動する。DB v1 はそのまま使用する。Artifact・Asset の書き換えや SQL の手動実行は不要。
+
+### 6. 移行完了を確認する
+
+- 端末で `updater-adopted`、`verified` と操作プロンプトを確認する。`status` の `source.cwd` と `current.cwd` が手順3の場所で、両方の SHA が承認した値、`previous` が保持され、`pending` がないことを確認する。
+- ブラウザーを再読み込みし、Releases の稼働 SHA、更新履歴、既存の Mission と成果を確認する。`GET /api/state` の `runtime.commit` が一致し、開発設定を有効にした場合は `runtime.managed` が `true` であることを確認する。旧版経由の適用元 Mission は「不明」のままでよい。新方式で採用した開発成果がない場合は候補が空でも正常。確認のための Push・再適用は不要。
+- **次回からは手順5の起動元（`source.cwd`）で手順4の設定を引き継ぎ、引数なしの `pnpm managed` を使う。** 以後の更新で `current.cwd` が変わっても起動元は変えない。
+
+### 移行中に起動できなかった場合
+
+全プロセスの停止を確認し、`$ORCH_DATA_DIR/updates/current.json` の `source.cwd`、`current`、`pending` と `history.jsonl` を読み取る。起動元の保存はサーバーの起動確認より先に行われる。`updater-adopted` の行だけで成否を判断しない。
+
+- 起動元が旧パスなら、手順3以降のパス・SHA・設定を再確認する。旧 Updater で再開する場合は旧 `source.cwd` で `pnpm managed` を使う。
+- 起動元が新パスなら、原因を解消して新 `source.cwd` で `pnpm managed` を使う。`adopt-updater` は繰り返さない。
+- 記録に矛盾がある場合は起動を保留し、ファイルを編集・削除せず人間が調査する。未完了の切替や直前のサーバーへの切り戻しは[障害と復旧](#障害と復旧)を参照。ロールバックでも Updater の起動元と DB は戻らない。開発 Mission を認識できない旧版に戻す前に待機中の仕事を確認し、旧版で開発 Mission を実行・確定しない。
 
 ## Web からの更新
 
