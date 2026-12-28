@@ -110,7 +110,7 @@ test("API and fake Codex adapter (no real model or external calls)", async () =>
   await writeFile(
     executable,
     `#!/usr/bin/env node
-const fs=require('fs');const args=process.argv.slice(2);let s='';process.stdin.on('data',v=>s+=v);process.stdin.on('end',()=>{if(!args.includes('read-only')||!s.includes('Inspect source'))process.exit(2);fs.writeFileSync(args[args.indexOf('-o')+1],'# Mock report');console.log(JSON.stringify({type:'turn.completed'}));});
+const fs=require('fs');const args=process.argv.slice(2);let s='';process.stdin.on('data',v=>s+=v);process.stdin.on('end',()=>{if(!args.includes('read-only')||!s.includes('Inspect source'))process.exit(2);fs.writeFileSync(args[args.indexOf('-o')+1],'# Mock report');console.error('secret-stderr');console.log(JSON.stringify({type:'turn.completed',token:'secret-event'}));});
 `,
     { mode: 0o755 },
   );
@@ -152,7 +152,8 @@ const fs=require('fs');const args=process.argv.slice(2);let s='';process.stdin.o
     assert.equal(store.get<Mission>("mission", m.id).status, "review");
     const t = store.all<Task>("task")[0]!;
     assert.equal(store.asset(t.output!).content, "# Mock report");
-    assert.ok(store.events(m.id).some((e) => e.type === "codex.event"));
+    assert.ok(store.events(m.id).some((e) => e.type === "codex.event" && e.message === "turn.completed"));
+    assert.doesNotMatch(JSON.stringify(store.events(m.id)), /secret-stderr|secret-event/);
     assert.equal(
       (
         await app.inject({

@@ -65,7 +65,7 @@ export function launch(release: Release, dir: string, apply?: ApplyHandler) {
     ).get())) throw new Error("Release cannot resume active workflows");
     if (hello.protocol !== 1) throw new Error("Unsupported release protocol");
     opened = true;
-    const msg = await expect("ready", { type: "open", dir, webApply: Boolean(apply), workflowApply: Boolean(apply) });
+    const msg = await expect("ready", { type: "open", dir, settingsVersion: 1, updaterRoot: process.cwd(), webApply: Boolean(apply), workflowApply: Boolean(apply) });
     if (msg.digest !== expected || readState(path, fingerprint) !== expected ||
         !/^http:\/\/127\.0\.0\.1:\d+$/.test(msg.address))
       throw new Error("Restored database or listen address mismatch");

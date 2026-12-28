@@ -1,3 +1,4 @@
+import { classifyFailure } from "./failures.ts";
 import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, realpathSync } from "node:fs";
@@ -133,9 +134,12 @@ export class Development {
       await promisify(execFile)("git", [...flags, "-c", "remote.origin.mirror=false",
         "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", "--",
         "origin", delivery.commit + ":refs/heads/" + branch], options(this.repository));
-    } catch {
+    } catch (cause) {
       // Transport errors can contain credentials. A lost acknowledgement is ambiguous.
-      const error = "Push 失敗または結果不明。再承認の前にリモートを確認してください。";
+      const detail = cause as { stderr?: string; stdout?: string };
+      const reason = classifyFailure((detail.stderr ?? "") + " " + (detail.stdout ?? ""));
+      const error = "Push 失敗または結果不明。" + (reason?.join("") ?? "Environment Check で接続と権限を確認してください。") +
+        "再承認の前にリモートを確認してください。";
       store.put<PushAttempt>("push", attempt.id, { ...attempt, status: "failed", endedAt: now(), error });
       throw new Error(error);
     }

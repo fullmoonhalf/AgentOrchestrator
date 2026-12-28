@@ -1,3 +1,4 @@
+import { classifyFailure } from "./failures.ts";
 import { currentStep } from "../domain/workflow.ts";
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -93,7 +94,7 @@ export class CodexHarness implements Harness {
   private checkEnabled() {
     if (!this.options.enabled)
       throw new Error(
-        "Codexは未有効化です。ORCH_CODEX_ENABLED=1 を設定して再起動してください。",
+        "Settings で Codex を有効にし、再起動してください。",
       );
   }
   async answer(r: ReviewRequest) {
@@ -205,6 +206,20 @@ export class CodexHarness implements Harness {
         stop();
       }, this.options.timeoutMs);
       signal.addEventListener("abort", stop, { once: true });
+      // CLI output can contain credentials, command arguments or arbitrary file contents.
+      // Keep only known event types and fixed failure descriptions in the activity log.
+      let reason: string | undefined;
+      function record(line: string) {
+        let type = "CLI 出力";
+        try {
+          const entry = JSON.parse(line);
+          if (typeof entry?.type === "string" &&
+              /^(thread|turn|item)\.(started|updated|completed|failed)$|^error$/.test(entry.type))
+            type = entry.type;
+        } catch { /* omit unstructured output */ }
+        if (type === "error" || type === "turn.failed") reason = classifyFailure(line)?.join("") ?? reason;
+        event("codex.event", type);
+      }
       let buffer = "";
       p.stdout.setEncoding("utf8");
       p.stdout.on("data", (s: string) => {
@@ -213,17 +228,17 @@ export class CodexHarness implements Harness {
         while ((j = buffer.indexOf("\n")) >= 0) {
           const line = buffer.slice(0, j);
           buffer = buffer.slice(j + 1);
-          if (line) event("codex.event", line.slice(0, 32000));
+          if (line) record(line);
         }
         if (buffer.length > 128000) {
-          event("codex.event", buffer.slice(0, 32000));
+          record(buffer);
           buffer = "";
         }
       });
       p.stderr.setEncoding("utf8");
-      p.stderr.on("data", (s: string) =>
-        event("codex.stderr", s.slice(0, 32000)),
-      );
+      p.stderr.on("data", (s: string) => {
+        reason = classifyFailure(s)?.join("") ?? reason;
+      });
       p.stdin.on("error", () => {});
       p.stdin.end(prompt);
       const cleanup = () => {
@@ -237,10 +252,10 @@ export class CodexHarness implements Harness {
       });
       p.on("close", (code) => {
         cleanup();
-        if (buffer) event("codex.event", buffer.slice(0, 32000));
+        if (buffer) record(buffer);
         if (timedOut) no(new Error("Codex実行の制限時間を超えました"));
         else if (signal.aborted) no(new Error("中断指示"));
-        else if (code !== 0) no(new Error("Codex exited " + code));
+        else if (code !== 0) no(new Error("Codex exited " + code + (reason ? " · " + reason : "")));
         else yes();
       });
     });

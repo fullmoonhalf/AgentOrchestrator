@@ -33,6 +33,7 @@ export class Engine {
     if (!task) return;
     const mission = this.store.get<Mission>("mission", task.missionId),
       agent = this.store.get<Agent>("agent", mission.agentId);
+    const harness = this.harnesses[agent.harness];
     const execution = this.store.start(task),
       controller = new AbortController();
     const promise = Promise.resolve().then(async () => {
@@ -69,7 +70,7 @@ export class Engine {
         controller.signal.throwIfAborted();
         if (mission.development && !this.development) throw new Error("開発 Workspace が無効です。");
         const workspace = mission.development && this.development!.prepare(this.store, mission, task, execution);
-        const report = await this.harnesses[agent.harness].run({
+        const report = await harness.run({
           agent,
           mission,
           task,
@@ -114,11 +115,11 @@ export class Engine {
       throw new TargetConflict("Worker は使用中または停止中です。終了後に質問してください。");
     const { turn, ...context } = this.store.startReview(mid, target, question, previousTurnId);
     const controller = new AbortController();
+    const harness = this.harnesses[context.agent.harness];
     const { signal } = controller;
     const promise = Promise.resolve().then(async () => {
       try {
         signal.throwIfAborted();
-        const harness = this.harnesses[context.agent.harness];
         if (!harness.answer) throw new Error("読み取り専用の回答に対応していません。");
         const answer = await harness.answer({ ...context, question, signal });
         signal.throwIfAborted();
