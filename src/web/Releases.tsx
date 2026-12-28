@@ -75,11 +75,12 @@ function History({ events, state }: { events: UpdateEvent[]; state: State }) {
   </section>;
 }
 
-export function Releases({ state, busy, action, open }: {
+export function Releases({ state, busy, action, open, diagnose }: {
   state: State & { runtime: ReleaseStatus };
   busy: boolean;
   action: (path: string, body: unknown) => Promise<unknown>;
   open: (m: Mission) => void;
+  diagnose: (id: string) => void;
 }) {
   const { runtime } = state;
   const { current, remote, commit } = runtime;
@@ -150,7 +151,10 @@ export function Releases({ state, busy, action, open }: {
                     previousId: runtime.updates.at(-1)?.id ?? null });
               }}>稼働環境に反映…</button>
           </div>
-          {pushes.map(p => <small key={p.id}>{date(p.startedAt)} · Push {p.status} · {p.remote} → {p.branch} · {p.commit} {p.error}</small>)}
+          {pushes.map(p => <small key={p.id}>{date(p.startedAt)} · Push {p.status} · {p.remote} → {p.branch} · {p.commit} {p.error}
+            {["failed", "interrupted"].includes(p.status) &&
+              <button className="link" onClick={() => diagnose(p.id)}>Git・認証を診断 →</button>}
+          </small>)}
         </div>;
       })}
     </section>

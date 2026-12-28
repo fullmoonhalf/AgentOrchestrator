@@ -98,15 +98,14 @@ test("local managed release, rejection, preflight failure, rollback and failed-b
   const verifyTree = dev.prepare(store, store.get("mission", flowMission.id), verification, verifying);
   assert.equal(dev.verified(verifyTree), candidate);
   store.success(verifying, "Fixture verification\nVERIFIED", candidate);
-  const initial = fingerprint(store.db);
+  const beforeSettings = fingerprint(store.db);
   store.close();
 
   // Exercise the same TTY confirmation as an operator. No unattended approval flag.
   function session(pin = "", startDir = cwd) {
     const bridge = "import os,pty,sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))";
     const proc = spawn("python3", ["-c", bridge, "pnpm", "managed", ...(pin ? pin.split(" ") : [])], {
-      ...options, cwd: startDir, env: { ...options.env, ORCH_CODEX_WORKSPACE: repository,
-        ORCH_CODEX_ENABLED: "1", ORCH_CODEX_WRITE: "1" },
+      ...options, cwd: startDir,
     });
     let output = "";
     for (const pipe of [proc.stdout, proc.stderr]) pipe.on("data", b => { output += b.toString(); });
@@ -143,6 +142,19 @@ test("local managed release, rejection, preflight failure, rollback and failed-b
   const originalAddress = log().at(-1).address;
   const running = async (address: string) => (await (await fetch(address + "/api/state")).json()).runtime.commit;
   assert.equal(await running(originalAddress), old);
+  const config = async (address: string) => (await fetch(address + "/api/settings")).json();
+  const { session: boot, revision } = await config(originalAddress);
+  assert.equal(revision, 0);
+  const saved = await fetch(originalAddress + "/api/settings", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ session: boot, revision, changes: {
+      enabled: true, write: true, workspace: repository, timeoutMs: 765432,
+    } }),
+  });
+  assert.equal(saved.status, 200, await saved.text());
+  assert.equal((await config(originalAddress)).effective.write, false);
+  const initial = readState(db, fingerprint);
+  assert.notEqual(initial, beforeSettings);
   assert.throws(() => lock(join(dir, "server.lock")), /Already in use/);
   assert.throws(() => lock(join(dir, "updates/updater.lock")), /Already in use/);
   first.send(apply + " latest");
@@ -171,6 +183,11 @@ test("local managed release, rejection, preflight failure, rollback and failed-b
   await first.until('"phase":"succeeded"');
   await first.prompt();
   assert.equal(await running(log().findLast(e => e.phase === "verified").address), next);
+  const upgraded = await config(log().findLast(e => e.phase === "verified").address);
+  assert.equal(upgraded.effective.write, true);
+  assert.equal(upgraded.effective.workspace, repository);
+  assert.equal(upgraded.effective.timeoutMs, 765432);
+  assert.equal(upgraded.history.length, 1);
   assert.equal(readState(log().at(-1).backup, fingerprint), initial);
   assert.equal(log().find(e => e.phase === "approved" && e.commit === next).evidence.artifactId, a.id);
   const address = log().findLast(e => e.phase === "verified").address;
@@ -188,6 +205,7 @@ test("local managed release, rejection, preflight failure, rollback and failed-b
   assert.equal(log().findLast(e => e.id === "lost-preflight").phase, "interrupted");
   const restarted = log().at(-1).address;
   assert.equal(await running(restarted), next);
+  assert.equal((await config(restarted)).effective.timeoutMs, 765432);
   const queue = async (title: string) => {
     const res = await fetch(restarted + "/api/missions", {
       method: "POST", headers: { "content-type": "application/json" },
@@ -352,6 +370,7 @@ test("local managed release, rejection, preflight failure, rollback and failed-b
   currentAddress = log().findLast(e => e.phase === "verified").address;
   for (let n = 0; n < 100 && (await workflowState()).step?.action === "apply"; n++) await delay(50);
   const resumed = await workflowState();
+  assert.equal((await config(currentAddress)).effective.timeoutMs, 765432);
   assert.equal(resumed.step?.action, "accept");
   assert.equal(resumed.mission.artifactId, null);
   assert.equal(resumed.state.runtime.current.operationId, operationId);

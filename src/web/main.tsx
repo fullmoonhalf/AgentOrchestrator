@@ -9,7 +9,6 @@ import {
   CheckCircle2,
   ChevronRight,
   Clock,
-  Code2,
   Database,
   Folder,
   GitBranch,
@@ -29,6 +28,7 @@ import type { State, Mission, AssetRef, Intent } from "../domain/model.ts";
 import { WorkflowEditor, WorkflowProgress } from "./Workflow.tsx";
 import { currentStep, type StepDefinition } from "../domain/workflow.ts";
 import { DecisionControls } from "./DecisionControls.tsx";
+import { Environment, type Related } from "./Environment.tsx";
 import { Releases, Workspaces } from "./Releases.tsx";
 import type { ReleaseStatus } from "../domain/model.ts";
 import "./style.css";
@@ -37,6 +37,7 @@ declare const __BUILD_ID__: string;
 
 type Runtime = ReleaseStatus & {
   preview?: boolean;
+  settingsSession?: string;
   lastSave: string | null;
   codexEnabled: boolean;
   codexWrite: boolean;
@@ -140,6 +141,13 @@ function App() {
     [asset, setAsset] = useState<AssetRef | null>(null),
     [detailTab, setDetailTab] = useState<"summary" | "logs">("summary"),
     [intentFilter, setIntentFilter] = useState<string>("all");
+  const [related, setRelated] = useState<Related>();
+  function diagnose(kind: Related["kind"], id: string) {
+    setRelated({ kind, id });
+    setTab("Settings");
+    document.querySelector("main")?.scrollTo(0, 0);
+    window.scrollTo(0, 0);
+  }
   const busy = submitting || !!s.runtime.preview;
   // A late poll must not undo a newer snapshot or remount a review form.
   const polls = useRef({ sent: 0, applied: 0 });
@@ -278,6 +286,7 @@ function App() {
               key={name}
               className={tab === name ? "active" : ""}
               onClick={() => {
+                setRelated(undefined);
                 setTab(name);
                 setSelected(null);
               }}
@@ -547,6 +556,12 @@ function App() {
                             </React.Fragment>
                           ))}
                       </div>
+                      {s.executions.filter(e => e.missionId === mission.id &&
+                        ["failed", "interrupted"].includes(e.status)).map(e =>
+                        <div className="setting-row" key={e.id}>
+                          <div><small>Execution · {e.id}</small>{e.error}</div>
+                          <button className="link" onClick={() => diagnose("Execution", e.id)}>実行環境を診断 →</button>
+                        </div>)}
                       <Workspaces mission={mission} state={s} />
                       <DecisionControls
                         key={mission.id}
@@ -738,7 +753,7 @@ function App() {
               <section className="panel">{missionList(inbox)}</section>
             </>
           )}
-          {tab === "Releases" && <Releases state={s} busy={busy || !connected || s.draining} action={action} open={open} />}
+          {tab === "Releases" && <Releases state={s} busy={busy || !connected || s.draining} action={action} open={open} diagnose={id => diagnose("Push", id)} />}
           {tab === "Settings" && (
             <>
               <div className="page-title">
@@ -747,29 +762,12 @@ function App() {
                   <p>実行環境と保存。</p>
                 </div>
               </div>
+              {!s.runtime.preview && <Environment key={s.runtime.settingsSession} req={req} disabled={busy || !connected || s.draining}
+                related={related} refresh={load} />}
               <section className="panel">
                 <div className="panel-title">
                   <h2>Local runtime</h2>
                   <Pill label={connected ? "running" : "blocked"} />
-                </div>
-                <div className="setting-row">
-                  <div>
-                    <b>Codex CLI</b>
-                    <small>
-                      {s.runtime.codexEnabled
-                        ? "有効"
-                        : "無効（デモ実行は利用可能）"}{" "}
-                      · {s.runtime.codexWrite ? "workspace-write" : "read-only"}
-                    </small>
-                  </div>
-                  <Code2 size={21} />
-                </div>
-                <div className="setting-row">
-                  <div>
-                    <b>作業ディレクトリ</b>
-                    <small>{s.runtime.workspace}</small>
-                  </div>
-                  <Folder size={21} />
                 </div>
                 <div className="setting-row">
                   <div>

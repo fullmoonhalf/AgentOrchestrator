@@ -6,6 +6,7 @@ import { workflowEvidence, approvedDelivery, accepted, fingerprint, lock, readSt
 import { checkTree, inspect, prepare, verifyCommit, verifyRelease, type Release } from "./release.ts";
 import type { UpdateRequest } from "../domain/model.ts";
 import { releaseStatus } from "./history.ts";
+import { savedSettings } from "../server/settings.ts";
 import { launch, type Respond } from "./server.ts";
 
 interface Installation {
@@ -92,11 +93,21 @@ async function confirm(action: string, sha: string) {
   return await terminal.question("Type " + text + " to confirm > ", { signal: stopInput.signal }) === text;
 }
 
+let activeWorkspace: string | undefined;
 async function start(release: Release, id: string) {
   if (quitting) throw new Error("Interrupted before startup");
+  // Freeze the updater's repository to the same boot snapshot as the server.
+  const saved = readState(db, savedSettings).saved;
+  const workspace = process.env.ORCH_CODEX_WORKSPACE || saved.workspace;
+  const writable = process.env.ORCH_CODEX_WRITE ? process.env.ORCH_CODEX_WRITE === "1" : saved.write;
+  activeWorkspace = undefined;
+  if (workspace && writable && realpathSync(workspace) === workspace &&
+      ![root, dir, release.cwd].some(p => p === workspace ||
+        p.startsWith(workspace + sep) || workspace.startsWith(p + sep)))
+    activeWorkspace = workspace;
   const child = launch(release, dir, (request, respond) => {
     if (quitting || switching || child !== server || !request || request.approval !== "apply" ||
-        request.from !== state.current.commit || !process.env.ORCH_CODEX_WORKSPACE)
+        request.from !== state.current.commit || !activeWorkspace)
       return respond("更新できません。稼働版と更新状況を確認してください。");
     const history = releaseStatus(dir, state.current.commit, true);
     if (history.historyError || ("operationId" in request && history.updates.some(u => u.id === request.operationId)) || (history.updates.at(-1)?.id ?? null) !== request.previousId)
@@ -143,14 +154,14 @@ async function switchRelease(args: string[], web?: { request: UpdateRequest; res
     }
     if (from.commit === commit) throw new Error("Already running this commit");
     const readEvidence = () => workflow
-      ? workflowEvidence(db, workflow, process.env.ORCH_CODEX_WORKSPACE!)
+      ? workflowEvidence(db, workflow, activeWorkspace!)
       : accepted(db, artifactId!);
     const evidence = rollback ? undefined : readEvidence();
     const w = evidence?.workspace;
     if (!rollback && !w && readState(db, db => db.prepare(
       "SELECT 1 FROM records WHERE kind='workspace' AND json_extract(data,'$.result.commit')=?",
     ).get(commit))) throw new Error("Use the accepted development Artifact for this commit");
-    const repository = w ? process.env.ORCH_CODEX_WORKSPACE : root;
+    const repository = w ? activeWorkspace : root;
     if (!repository || (w && (w.repository !== repository || commit !== w.result?.commit)))
       throw new Error("Development repository or pin mismatch");
     if (!rollback) verifyCommit(repository, commit);

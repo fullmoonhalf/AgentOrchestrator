@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { Development } from "./git.ts";
+import { RuntimeSettings } from "./settings.ts";
 import { releaseStatus } from "../updater/history.ts";
 import type { UpdateRequest } from "../domain/model.ts";
 import { resolve, join } from "node:path";
@@ -14,6 +14,7 @@ import fastifyStatic from "@fastify/static";
 
 // A release without this handshake only ever sees a disposable directory.
 const commit = process.env.ORCH_MANAGED_COMMIT;
+let updaterRoot: string | undefined;
 let webApply = false;
 let workflowApply = false;
 let dir = resolve(process.env.ORCH_DATA_DIR || "data");
@@ -23,6 +24,7 @@ if (commit) {
   const [config] = await once(process, "message");
   if (config?.type !== "open") throw new Error("Expected updater configuration");
   dir = config.dir;
+  if (config.settingsVersion === 1) updaterRoot = config.updaterRoot;
   webApply = config.webApply === true;
   workflowApply = config.workflowApply === true;
   process.env.ORCH_DATA_DIR = dir;
@@ -35,29 +37,12 @@ if (!commit && existsSync(join(dir, "updates", "current.json")))
 const dbPath = join(dir, "state.sqlite");
 if (commit) readState(dbPath, fingerprint);
 const releases = () => ({ ...releaseStatus(dir, commit, webApply && Boolean(development)), workflowApply });
-const store = new Store(dbPath, releases);
-const enabled = process.env.ORCH_CODEX_ENABLED === "1",
-  write = process.env.ORCH_CODEX_WRITE === "1";
-const workspace = resolve(process.env.ORCH_CODEX_WORKSPACE || process.cwd());
-if (write && (!enabled || !process.env.ORCH_CODEX_WORKSPACE))
-  throw new Error(
-    "Workspace-write requires enabling Codex and an explicit ORCH_CODEX_WORKSPACE",
-  );
-const development = write ? new Development(workspace, [dir, process.cwd()]) : undefined;
+const store: Store = new Store(dbPath, releases);
+const settings = new RuntimeSettings(store, process.env, updaterRoot, Boolean(commit && !updaterRoot));
+const { development } = settings;
 if (!commit) store.recover();
-const engine = new Engine(store, {
-  demo: new DemoHarness(),
-  codex: new CodexHarness({
-    enabled,
-    workspace,
-    outputDir: join(dir, "executions"),
-    write,
-    timeoutMs: Math.max(
-      1000,
-      Number(process.env.ORCH_CODEX_TIMEOUT_MS) || 600000,
-    ),
-  }),
-}, development);
+const codex = () => new CodexHarness({ ...settings.effective, outputDir: join(dir, "executions") });
+const engine = new Engine(store, { demo: new DemoHarness(), codex: codex() }, development);
 engine.draining = Boolean(commit);
 if (!commit && !store.all("project").length)
   store.createProject(
@@ -121,9 +106,10 @@ const app = makeApi(
   save,
   () => ({
     lastSave,
-    codexEnabled: enabled,
-    codexWrite: write,
-    workspace,
+    settingsSession: settings.session,
+    codexEnabled: settings.effective.enabled,
+    codexWrite: settings.effective.write,
+    workspace: settings.effective.workspace,
     worker: "local",
     version: "0.1.0",
     buildId,
@@ -133,13 +119,24 @@ const app = makeApi(
   }),
   () => void shutdown(),
   webApply ? requestApply : undefined,
+  {
+    settings, port: () => listeningPort, commit, webApply, workflowApply,
+    changed: previous => {
+      if (previous.timeoutMs !== settings.effective.timeoutMs) engine.harnesses.codex = codex();
+      if (previous.autosaveMs !== settings.effective.autosaveMs) {
+        clearInterval(autosave);
+        autosave = scheduleSave();
+      }
+    },
+  },
 );
 if (existsSync(webDir)) {
   await app.register(fastifyStatic, { root: webDir });
 }
-const port = Number(process.env.ORCH_PORT || 8787);
+let listeningPort = Number(process.env.ORCH_PORT || 8787);
 try {
-  const address = await app.listen({ host: "127.0.0.1", port });
+  const address = await app.listen({ host: "127.0.0.1", port: listeningPort });
+  listeningPort = Number(new URL(address).port);
   console.log("Agent Orchestrator " + address);
   if (commit) {
     process.on("message", (msg: { type: string }) => {
@@ -166,12 +163,12 @@ const poll = setInterval(() => {
     console.error("Scheduler", e);
   }
 }, 250);
-const autosave = setInterval(
-  () => {
+function scheduleSave() {
+  return setInterval(() => {
     if (!engine.draining) void save().catch((e) => console.error("Auto Save", e));
-  },
-  Math.max(1000, Number(process.env.ORCH_AUTOSAVE_MS) || 300000),
-);
+  }, settings.effective.autosaveMs);
+}
+let autosave = scheduleSave();
 async function shutdown() {
   if (stopping) return;
   stopping = true;

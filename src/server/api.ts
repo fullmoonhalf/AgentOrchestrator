@@ -1,3 +1,6 @@
+import { diagnose } from "./diagnostics.ts";
+import type { RuntimeSettings } from "./settings.ts";
+import type { Settings } from "../domain/environment.ts";
 import Fastify from "fastify";
 import { z } from "zod";
 import { Store, TargetConflict } from "./store.ts";
@@ -36,6 +39,15 @@ export function makeApi(
   info: () => Record<string, unknown>,
   shutdown?: () => void,
   apply?: (request: UpdateRequest) => Promise<void>,
+  environment?: {
+    settings: RuntimeSettings;
+    port: () => number;
+    changed: (previous: Settings) => void;
+    commit?: string;
+    webApply: boolean;
+    workflowApply: boolean;
+    check?: typeof diagnose;
+  },
 ) {
   const app = Fastify({ logger: false, bodyLimit: 1_048_576 });
   app.addHook("onRequest", async (req, reply) => {
@@ -84,6 +96,35 @@ export function makeApi(
     runtime: info(),
     draining: engine.draining,
   }));
+  if (environment) {
+    const { settings, port, changed, commit, webApply, workflowApply, check = diagnose } = environment;
+    const view = () => ({
+      ...settings.view(port()),
+      report: JSON.parse(String(store.db.prepare(
+        "SELECT data FROM records WHERE kind='environmentCheck' ORDER BY rowid DESC LIMIT 1"
+      ).get()?.data ?? "null")),
+    });
+    app.get("/api/settings", view);
+    app.post("/api/settings", req => {
+      const previous = settings.effective;
+      settings.update(req.body);
+      changed(previous);
+      return view();
+    });
+    let checking = false;
+    app.post("/api/environment/check", async req => {
+      if (!z.strictObject({}).safeParse(req.body).success) throw new Error("診断パラメーターは指定できません。");
+      if (checking) throw new TargetConflict("診断中です。完了を待ってください。");
+      checking = true;
+      try {
+        const report = await check({
+          settings: settings.effective, dataDir: settings.dataDir, port: port(), listening: app.server.listening,
+          commit, connected: Boolean(process.connected), webApply, workflowApply, legacyUpdater: settings.legacyUpdater,
+        });
+        return store.put("environmentCheck", report.id, report);
+      } finally { checking = false; }
+    });
+  }
   function development() {
     if (!engine.development) throw new TargetConflict("開発 Workspace が無効です。");
     return engine.development;
