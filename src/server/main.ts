@@ -1,5 +1,9 @@
+import { randomUUID } from "node:crypto";
+import { Development } from "./git.ts";
+import { releaseStatus } from "../updater/history.ts";
+import type { ApplyRequest } from "../domain/model.ts";
 import { resolve, join } from "node:path";
-import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { once } from "node:events";
 import { fingerprint, lock, readState } from "../updater/state.ts";
 import { Store } from "./store.ts";
@@ -10,6 +14,7 @@ import fastifyStatic from "@fastify/static";
 
 // A release without this handshake only ever sees a disposable directory.
 const commit = process.env.ORCH_MANAGED_COMMIT;
+let webApply = false;
 let dir = resolve(process.env.ORCH_DATA_DIR || "data");
 if (commit) {
   if (!process.send) throw new Error("Updater IPC required");
@@ -17,6 +22,7 @@ if (commit) {
   const [config] = await once(process, "message");
   if (config?.type !== "open") throw new Error("Expected updater configuration");
   dir = config.dir;
+  webApply = config.webApply === true;
   process.env.ORCH_DATA_DIR = dir;
   delete process.env.ORCH_MANAGED_COMMIT;
 }
@@ -35,8 +41,7 @@ if (write && (!enabled || !process.env.ORCH_CODEX_WORKSPACE))
   throw new Error(
     "Workspace-write requires enabling Codex and an explicit ORCH_CODEX_WORKSPACE",
   );
-if (write && realpathSync(workspace) === realpathSync(process.cwd()))
-  throw new Error("Workspace-write requires a separate checkout");
+const development = write ? new Development(workspace, [dir, process.cwd()]) : undefined;
 const engine = new Engine(store, {
   demo: new DemoHarness(),
   codex: new CodexHarness({
@@ -49,7 +54,7 @@ const engine = new Engine(store, {
       Number(process.env.ORCH_CODEX_TIMEOUT_MS) || 600000,
     ),
   }),
-});
+}, development);
 engine.draining = Boolean(commit);
 if (!commit && !store.all("project").length)
   store.createProject(
@@ -84,6 +89,29 @@ function save() {
     });
   return saving;
 }
+function requestApply(request: ApplyRequest) {
+  return new Promise<void>((resolve, reject) => {
+    const id = randomUUID();
+    const timer = setTimeout(unknown, 30000);
+    function unknown() { finish("更新要求の成否が不明です。履歴を確認してください。"); }
+    function finish(error?: string) {
+      clearTimeout(timer);
+      process.off("message", receive);
+      process.off("disconnect", unknown);
+      if (error) reject(new Error(error));
+      else resolve();
+    }
+    function receive(msg: { type: string; id: string; error?: string }) {
+      if (msg.type === "apply-result" && msg.id === id) finish(msg.error);
+    }
+    process.on("message", receive);
+    process.once("disconnect", unknown);
+    process.send!({ type: "apply", id, request }, e => { if (e) unknown(); });
+  });
+}
+const webDir = resolve("dist/web");
+const buildFile = join(webDir, "build-id.txt");
+const buildId = existsSync(buildFile) ? readFileSync(buildFile, "utf8") : undefined;
 const app = makeApi(
   store,
   engine,
@@ -95,11 +123,14 @@ const app = makeApi(
     workspace,
     worker: "local",
     version: "0.1.0",
-    commit,
+    buildId,
+    apiVersion: 2,
+    remote: development?.remote(),
+    ...releaseStatus(dir, commit, webApply && Boolean(development)),
   }),
   () => void shutdown(),
+  webApply ? requestApply : undefined,
 );
-const webDir = resolve("dist/web");
 if (existsSync(webDir)) {
   await app.register(fastifyStatic, { root: webDir });
 }

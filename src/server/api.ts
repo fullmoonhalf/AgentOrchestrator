@@ -1,11 +1,18 @@
 import Fastify from "fastify";
 import { z } from "zod";
 import { Store, TargetConflict } from "./store.ts";
+import type { ApplyRequest, Workspace } from "../domain/model.ts";
+import { approvedDelivery } from "../updater/state.ts";
 import { Engine } from "./engine.ts";
 
 const short = z.string().trim().min(1).max(160);
 const long = z.string().max(50000);
 const ref = z.object({ assetId: short, revision: z.number().int().positive() });
+const sha = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
+const delivery = {
+  artifactId: short, missionId: short, executionId: short,
+  output: ref, commit: sha,
+};
 const intent = z.enum(["requested", "pending", "deferred"]);
 const target = z.strictObject({
   status: z.enum(["queued", "running", "blocked", "review"]),
@@ -20,6 +27,7 @@ export function makeApi(
   save: () => Promise<string>,
   info: () => Record<string, unknown>,
   shutdown?: () => void,
+  apply?: (request: ApplyRequest) => Promise<void>,
 ) {
   const app = Fastify({ logger: false, bodyLimit: 1_048_576 });
   app.addHook("onRequest", async (req, reply) => {
@@ -68,6 +76,30 @@ export function makeApi(
     runtime: info(),
     draining: engine.draining,
   }));
+  function development() {
+    if (!engine.development) throw new TargetConflict("開発 Workspace が無効です。");
+    return engine.development;
+  }
+  app.get("/api/workspaces/:id/diff", req => {
+    const { id } = z.object({ id: short }).parse(req.params);
+    return development().diff(store.get<Workspace>("workspace", id));
+  });
+  app.post("/api/git/push", async req => {
+    const request = z.strictObject({
+      ...delivery, remote: z.string().min(1), branch: short,
+      approval: z.enum(["push", "push-main"]), previousId: short.nullable(),
+    }).parse(req.body);
+    return development().push(store, request);
+  });
+  app.post("/api/updates/apply", async (req, reply) => {
+    const request = z.strictObject({ ...delivery, from: sha, approval: z.literal("apply"), previousId: short.nullable() }).parse(req.body);
+    const runtime = info();
+    if (!apply || !runtime.managed || request.from !== runtime.commit || request.commit === request.from)
+      throw new TargetConflict("Updater と稼働コミットを再確認してください。");
+    approvedDelivery(store.path, request, development().repository);
+    await apply(request);
+    return reply.code(202).send({ ok: true });
+  });
   app.get("/api/missions/:id/events", (req) =>
     store.events(z.object({ id: short }).parse(req.params).id),
   );
@@ -112,10 +144,11 @@ export function makeApi(
         desiredState: long.default(""),
         workflow: long.default(""),
         intent: intent.default("pending"),
+        development: z.strictObject({ base: sha }).optional(),
         inputs: z.array(ref).max(100).default([]),
       })
       .parse(req.body);
-    return store.createMission(x);
+    return store.createMission({ ...x, development: x.development && development().pin(x.development.base) });
   });
   app.post("/api/missions/:id/intent", (req) => {
     const x = z.object({ intent, target }).parse(req.body);

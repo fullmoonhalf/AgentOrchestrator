@@ -21,6 +21,8 @@ import {
   type Product,
   type Memory,
   type Intent,
+  type Workspace,
+  type PushAttempt,
 } from "../domain/model.ts";
 
 const id = () => randomUUID();
@@ -112,6 +114,8 @@ export class Store {
       assets: this.all("asset"),
       memories: this.all("memory"),
       events: this.events(),
+      workspaces: this.all("workspace"),
+      pushes: this.all("push"),
     };
   }
   createProject(name: string, description: string): Project {
@@ -185,11 +189,14 @@ export class Store {
       | "workflow"
       | "intent"
       | "inputs"
+      | "development"
     >,
   ): Mission {
     return this.atomic(() => {
       this.get<Project>("project", input.projectId);
-      this.get<Agent>("agent", input.agentId);
+      const agent = this.get<Agent>("agent", input.agentId);
+      if (input.development && agent.harness !== "codex")
+        throw new Error("開発 Mission には Codex が必要です。");
       const allowed = new Set(
         this.productRefs(input.projectId).map(
           (r) => r.assetId + ":" + r.revision,
@@ -327,7 +334,18 @@ export class Store {
       throw new TargetConflict();
     return { m, t };
   }
-  success(e: Execution, report: string) {
+  reserveWorkspace(e: Execution, workspace: Workspace) {
+    this.atomic(() => {
+      const { m } = this.running(e);
+      if (workspace.executionId !== e.id || workspace.missionId !== m.id ||
+          !m.development || m.development.base !== workspace.base ||
+          m.development.repository !== workspace.repository || workspace.result)
+        throw new TargetConflict();
+      this.db.prepare("INSERT INTO records VALUES('workspace',?,?)").run(e.id, JSON.stringify(workspace));
+      this.event("workspace.reserved", JSON.stringify(workspace), m.id, e.id);
+    });
+  }
+  success(e: Execution, report: string, commit?: string) {
     return this.atomic(() => {
       const { m, t } = this.running(e);
       const ref = this.addAsset(
@@ -336,6 +354,14 @@ export class Store {
         report,
         "report-" + m.id,
       );
+      if (m.development) {
+        if (!commit) throw new Error("Missing development commit");
+        const w = this.get<Workspace>("workspace", e.id);
+        if (w.result || w.missionId !== m.id) throw new TargetConflict();
+        const result = { commit, output: ref };
+        this.put("workspace", e.id, { ...w, result });
+        this.event("workspace.committed", JSON.stringify(result), m.id, e.id);
+      }
       this.put<Task>("task", t.id, { ...t, status: "completed", output: ref });
       this.put<Execution>("execution", e.id, {
         ...e,
@@ -369,6 +395,12 @@ export class Store {
     });
   }
   recover() {
+    for (const push of this.all<PushAttempt>("push"))
+      if (push.status === "running")
+        this.put<PushAttempt>("push", push.id, {
+          ...push, status: "interrupted", endedAt: now(),
+          error: "Push の成否が不明です。リモートを確認してください。",
+        });
     for (const turn of this.all<ReviewTurn>("reviewTurn"))
       if (turn.status === "running")
         this.endReview(turn.id, { status: "interrupted", error: "前回の回答生成が途中で停止しました。" });
@@ -519,6 +551,13 @@ export class Store {
         createdAt: now(),
         outcome,
       };
+      if (m.development && target.status === "review" && target.executionId) {
+        const w = this.get<Workspace>("workspace", target.executionId);
+        if (!w.result || w.missionId !== mid || w.executionId !== target.executionId ||
+            w.result.output.assetId !== target.output?.assetId || w.result.output.revision !== target.output.revision)
+          throw new TargetConflict();
+        a.git = { executionId: w.executionId, ...w.result };
+      }
       this.put("artifact", a.id, a);
       const p = this.get<Project>("project", m.projectId);
       const product = this.get<Product>("product", p.productId);

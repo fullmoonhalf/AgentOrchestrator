@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import React, { useEffect, useRef, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -26,9 +27,13 @@ import {
 } from "lucide-react";
 import type { State, Mission, AssetRef, Intent } from "../domain/model.ts";
 import { DecisionControls } from "./DecisionControls.tsx";
+import { Releases, Workspaces } from "./Releases.tsx";
+import type { ReleaseStatus } from "../domain/model.ts";
 import "./style.css";
 
-type Runtime = {
+declare const __BUILD_ID__: string;
+
+type Runtime = ReleaseStatus & {
   lastSave: string | null;
   codexEnabled: boolean;
   codexWrite: boolean;
@@ -38,6 +43,8 @@ type Runtime = {
 };
 type Snapshot = State & { runtime: Runtime; draining: boolean };
 const empty: Snapshot = {
+  workspaces: [],
+  pushes: [],
   projects: [],
   agents: [],
   missions: [],
@@ -50,6 +57,7 @@ const empty: Snapshot = {
   memories: [],
   events: [],
   runtime: {
+    managed: false, updates: [],
     lastSave: null,
     codexEnabled: false,
     codexWrite: false,
@@ -96,6 +104,7 @@ const tabs = [
   ["Agents", Users],
   ["Products", Box],
   ["Inbox", Inbox],
+  ["Releases", GitBranch],
   ["Settings", Settings],
 ] as const;
 type Tab = (typeof tabs)[number][0];
@@ -114,6 +123,7 @@ function App() {
     [selected, setSelected] = useState<string | null>(null),
     [modal, setModal] = useState<"mission" | "agent" | "project" | null>(null),
     [notice, setNotice] = useState(""),
+    [incompatible, setIncompatible] = useState(false),
     [connected, setConnected] = useState(false),
     [busy, setBusy] = useState(false),
     [mLogs, setMLogs] = useState<State["events"]>([]),
@@ -128,6 +138,11 @@ function App() {
       const next = await req("/state");
       if (request < polls.current.applied) return;
       polls.current.applied = request;
+      if (next.runtime?.apiVersion !== 2 ||
+          (import.meta.env.PROD && next.runtime.buildId !== __BUILD_ID__)) {
+        setIncompatible(true);
+        return;
+      }
       setS(next);
       setConnected(true);
     } catch {
@@ -175,6 +190,11 @@ function App() {
       setBusy(false);
     }
   };
+  if (incompatible) return <main className="content"><section className="panel" role="alert">
+    <h2>稼働版と画面のバージョンが異なります</h2>
+    <p>再読み込み後、Releases で更新履歴を確認してください。操作は再送されません。</p>
+    <button className="btn primary" onClick={() => location.reload()}>再読み込み</button>
+  </section></main>;
   const mission = s.missions.find((m) => m.id === selected),
     artifact = s.artifacts.find((a) => a.id === mission?.artifactId),
     project = (id: string) => s.projects.find((p) => p.id === id),
@@ -293,6 +313,10 @@ function App() {
           </div>
         </header>
         <div className="content">
+          {(!connected || s.draining) && <div role="status" className="notice">
+            {s.draining ? "起動または停止処理中です。" : "接続を確認しています。"}
+            更新中は自動で再接続します。操作は再送せず、履歴を確認してください。
+          </div>}
           {notice && (
             <div className="notice">
               <span>{notice}</span>
@@ -510,6 +534,7 @@ function App() {
                             </React.Fragment>
                           ))}
                       </div>
+                      <Workspaces mission={mission} state={s} />
                       <DecisionControls
                         key={mission.id}
                         mission={mission}
@@ -700,6 +725,7 @@ function App() {
               <section className="panel">{missionList(inbox)}</section>
             </>
           )}
+          {tab === "Releases" && <Releases state={s} busy={busy || !connected || s.draining} action={action} open={open} />}
           {tab === "Settings" && (
             <>
               <div className="page-title">
@@ -819,6 +845,8 @@ function CreateModal({
   submit: (path: string, body: unknown) => Promise<void>;
 }) {
   const [projectId, setProjectId] = useState(state.projects[0]?.id || ""),
+    [agentId, setAgentId] = useState(state.agents[0]?.id ?? ""),
+    [development, setDevelopment] = useState(false),
     [refs, setRefs] = useState<AssetRef[]>([]),
     [sending, setSending] = useState(false);
   const product = state.products.find((p) => p.projectId === projectId),
@@ -836,7 +864,7 @@ function CreateModal({
   async function handle(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     setSending(true);
-    const f = Object.fromEntries(new FormData(e.currentTarget));
+    const { base, ...f } = Object.fromEntries(new FormData(e.currentTarget));
     try {
       await submit(
         "/" +
@@ -845,7 +873,7 @@ function CreateModal({
             : kind === "agent"
               ? "agents"
               : "projects"),
-        kind === "mission" ? { ...f, inputs: refs } : f,
+        kind === "mission" ? { ...f, inputs: refs, development: development ? { base } : undefined } : f,
       );
     } finally {
       setSending(false);
@@ -902,7 +930,7 @@ function CreateModal({
               </label>
               <label>
                 Agent
-                <select name="agentId" required>
+                <select name="agentId" required value={agentId} onChange={e => { setAgentId(e.target.value); setDevelopment(false); }}>
                   {state.agents.map((a) => (
                     <option key={a.id} value={a.id}>
                       {a.name} ({a.harness})
@@ -911,6 +939,16 @@ function CreateModal({
                 </select>
               </label>
             </div>
+            {state.runtime.codexWrite && state.agents.find(a => a.id === agentId)?.harness === "codex" && <>
+              <label className="checkbox-row">
+                <input type="checkbox" checked={development} onChange={e => setDevelopment(e.target.checked)} />
+                開発 Mission · 専用 Branch / Worktree で変更し、ローカルにコミットする
+              </label>
+              {development && <label>起点コミット（完全 SHA）
+                <input name="base" required defaultValue={state.runtime.commit ?? ""} pattern="[0-9a-f]{40}|[0-9a-f]{64}" />
+                <small>{state.runtime.workspace} · 無視対象を除く全変更を保存します。</small>
+              </label>}
+            </>}
             <label>
               Objective
               <textarea

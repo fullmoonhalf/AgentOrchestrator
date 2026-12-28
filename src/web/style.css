@@ -887,3 +887,32 @@ textarea {
 .review-box textarea {
   margin-top: 8px;
 }
+.release {
+  overflow-wrap: anywhere;
+}
+.release small, .release code {
+  display: block;
+  margin: 7px 0;
+  line-height: 1.6;
+}
+.release small {
+  color: #556578;
+}
+.release code {
+  color: #096c71;
+}
+.release-row {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.release summary {
+  cursor: pointer;
+  padding: 6px 0;
+  font-weight: 600;
+}
+.release .asset-text {
+  white-space: pre;
+  max-height: 420px;
+  overflow: auto;
+}

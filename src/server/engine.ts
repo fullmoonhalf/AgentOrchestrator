@@ -1,3 +1,4 @@
+import type { Development } from "./git.ts";
 import { Store, TargetConflict } from "./store.ts";
 import type { Harness } from "./harness.ts";
 import {
@@ -23,6 +24,7 @@ export class Engine {
   constructor(
     readonly store: Store,
     readonly harnesses: Record<Agent["harness"], Harness>,
+    readonly development?: Development,
   ) {}
   tick() {
     if (this.draining || this.active) return;
@@ -63,6 +65,9 @@ export class Engine {
           mission.id,
           execution.id,
         );
+        controller.signal.throwIfAborted();
+        if (mission.development && !this.development) throw new Error("開発 Workspace が無効です。");
+        const workspace = mission.development && this.development!.prepare(this.store, mission, task, execution);
         const report = await this.harnesses[agent.harness].run({
           agent,
           mission,
@@ -70,13 +75,14 @@ export class Engine {
           inputs,
           memory,
           previous,
+          workspace: workspace?.cwd,
           executionId: execution.id,
           signal: controller.signal,
           event: (type, msg) =>
             this.store.event(type, msg, mission.id, execution.id),
         });
         if (controller.signal.aborted) throw new Error("中断指示");
-        this.store.success(execution, report);
+        this.store.success(execution, report, workspace && this.development!.finish(workspace));
       } catch (e) {
         this.store.fail(
           execution,

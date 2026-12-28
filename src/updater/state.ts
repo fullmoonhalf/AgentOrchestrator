@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import type { Artifact, Asset, Execution, Mission, Product, Project, Task } from "../domain/model.ts";
+import type { Delivery, Workspace, Artifact, Asset, Execution, Mission, Product, Project, Task } from "../domain/model.ts";
 
 // Dedicated SQLite lock files, separate from the state DB. The OS releases
 // the lock even after a crash. Never infer ownership from a reused PID.
@@ -78,6 +78,27 @@ export function accepted(path: string, artifactId: string) {
         task.output?.assetId !== output.assetId || task.output.revision !== output.revision ||
         execution.missionId !== m.id || execution.taskId !== task.id || execution.status !== "completed")
       throw new Error("Inconsistent Task or Execution");
-    return { artifactId, projectId: p.id, missionId: m.id, target };
+    const workspace = m.development ? get<Workspace>("workspace", target.executionId) : undefined;
+    if (workspace && (a.git?.executionId !== target.executionId || a.git.commit !== workspace.result?.commit ||
+        a.git.output.assetId !== output.assetId || a.git.output.revision !== output.revision ||
+        workspace.executionId !== execution.id || workspace.missionId !== m.id ||
+        workspace.base !== m.development?.base || workspace.repository !== m.development.repository ||
+        !workspace.result || workspace.result.output.assetId !== output.assetId ||
+        workspace.result.output.revision !== output.revision))
+      throw new Error("Inconsistent development result");
+    return { artifactId, projectId: p.id, missionId: m.id, target, ...(workspace && { workspace }) };
   });
+}
+
+// Both the UI adapter and the independent updater re-read the fixed decision.
+export function approvedDelivery(path: string, request: Delivery, repository: string): Delivery {
+  const evidence = accepted(path, request.artifactId);
+  const { missionId, target } = evidence;
+  const output = target.output!;
+  if (missionId !== request.missionId || target.executionId !== request.executionId ||
+      output.assetId !== request.output.assetId || output.revision !== request.output.revision ||
+      !evidence.workspace || evidence.workspace.repository !== repository ||
+      evidence.workspace.result?.commit !== request.commit)
+    throw new Error("採用済み成果と Git コミットの対応を確認してください。");
+  return { artifactId: evidence.artifactId, missionId, executionId: target.executionId!, output, commit: request.commit };
 }

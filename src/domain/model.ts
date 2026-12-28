@@ -35,6 +35,7 @@ export interface Mission {
   desiredState: string;
   workflow: string;
   intent: Intent;
+  development?: { base: string; repository: string };
   status: MissionStatus;
   origin: "human" | "agent";
   inputs: AssetRef[];
@@ -79,6 +80,7 @@ export interface Artifact {
   outcome: string;
   /** Absent on historical artifacts. Never infer acceptance from refs. */
   decisionTarget?: DecisionTarget;
+  git?: { executionId: string; output: AssetRef; commit: string };
 }
 export interface DecisionTarget {
   status: "queued" | "running" | "blocked" | "review";
@@ -134,6 +136,8 @@ export interface State {
   assets: Asset[];
   memories: Memory[];
   events: Activity[];
+  workspaces: Workspace[];
+  pushes: PushAttempt[];
 }
 export const now = () => new Date().toISOString();
 
@@ -178,4 +182,62 @@ export function sameTarget(a: DecisionTarget, b: DecisionTarget): boolean {
         a.output.assetId === b.output.assetId &&
         a.output.revision === b.output.revision))
   );
+}
+
+// The execution ID identifies a single attempt, including abandoned checkouts.
+export interface Workspace {
+  executionId: string;
+  missionId: string;
+  repository: string;
+  cwd: string;
+  branch: string;
+  base: string;
+  parent: string;
+  result?: { commit: string; output: AssetRef };
+}
+
+export interface Delivery {
+  artifactId: string;
+  missionId: string;
+  executionId: string;
+  output: AssetRef;
+  commit: string;
+}
+
+export interface PushAttempt extends Delivery {
+  id: string;
+  remote: string;
+  branch: string;
+  startedAt: string;
+  endedAt?: string;
+  status: "running" | "succeeded" | "failed" | "interrupted";
+  error?: string;
+}
+
+export interface ApplyRequest extends Delivery {
+  from: string;
+  approval: "apply";
+  previousId: string | null;
+}
+
+export interface UpdateEvent {
+  at: string;
+  id: string;
+  phase: string;
+  action?: string;
+  from?: string;
+  commit?: string;
+  missionId?: string;
+  artifactId?: string;
+  revision?: number;
+  error?: string;
+}
+
+export interface ReleaseStatus {
+  commit?: string;
+  current?: Delivery;
+  updates: UpdateEvent[];
+  managed: boolean;
+  historyError?: string;
+  remote?: string;
 }

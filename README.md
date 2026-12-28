@@ -69,12 +69,20 @@ pnpm start
 「開発担当」を選び、docs/bootstrap.md の第1 Mission を発行する。
 本物の Codex CLI の実行は利用者の環境で確認する必要がある。今回の自動テストではモック CLI で stdin、引数、標準出力イベント、結果ファイルの取得を確認済み。
 
-コード変更を委任する段階では、稼働中のソースとは別の作業ツリー・ブランチを用意し、`ORCH_CODEX_WORKSPACE` をその場所に変更した上で `ORCH_CODEX_WRITE=1` を設定する。実行前に作業ツリーの内容、CLI の設定、権限、利用枠を確認する。
-CLI の結果を採用しても、Git merge、push、deploy は行わない。変更差分とテストを人間が確認する。API から unrestricted mode を指定する機能はない。
+### 開発 Mission と Git
+
+1. 稼働版とデータディレクトリから独立した信頼できる開発用 Git リポジトリのルートを `ORCH_CODEX_WORKSPACE` に指定し、`ORCH_CODEX_ENABLED=1`、`ORCH_CODEX_WRITE=1` で起動する。起点コミットのオブジェクト、リポジトリの隣への書き込み権限、Git の設定と CLI 権限を確認する。Push を使う場合は開発リポジトリの `origin` が既に設定済みであること。
+2. New Mission で Codex Agent と「開発 Mission」を選び、**完全な小文字 SHA** を確認して発行する。管理起動時は稼働 SHA を入力欄に表示する。開発リポジトリに存在しない SHA や Branch 名は使えない。未指定の通常 Mission と既存の Codex Mission は書き込み設定が有効でも read-only。判断待ち・やらなくてもいいの間は作業ツリーを作らない。
+3. 実行ごとに `mission/<Mission ID>/<Execution ID>` とリポジトリの隣の専用 Worktree を作る。起点の追跡対象だけを展開する。未コミットの変更、node_modules やローカル設定は引き継がない。必要な検証準備は Workflow で指示する。成功時に専用ツリーの変更を Git の通常の除外設定で一括保存する。差分なし、Agent による HEAD 変更、保存失敗等は要確認になる。機密ファイルや不要な生成物が混入しないよう事前に除外設定、採用前に差分を確認する。
+4. Mission 詳細で成果、起点と固定コミット間の差分、質問・回答を確認する。差し戻しでは直前の成果ツリーを新しい Worktree に展開し、元の起点を親として累積差分をコミットする。これにより差し戻した中間コミットを Push に含めない。再試行では同じ固定入力から別の作業場所を作り、失敗時の編集は元の場所に残す。自動削除はしない。
+5. 採用後に **Releases** で対象を選ぶ。採用だけでは Push も更新も行わない。Push は表示された単一の origin と開発 Branch が対象。main への送信は別ボタンで main と入力して再確認する。Force Push はしない。HTTPS（認証情報なし）、GitHub 形式の SSH、試験用の絶対ローカルパスに対応する。送信先に認証情報を埋め込まない。通信断や中断時はリモートの SHA を照合してから明示的に再承認する。
+6. 稼働環境への反映は [Updater の導入・更新・復旧手順](docs/self-update.md) を参照。Push は反映の前提ではない。起点が現在の稼働 SHA と異なる場合、差分を自動マージしないので稼働版固有の変更を失わないか確認する。
+
+DB v1 の records に workspace（Execution 単位）と push（試行単位）を追加する。開発成果の Artifact は `git` で Execution、採否判断対象の成果 Revision と固定 SHA を保持する。過去の Artifact・Asset は補完しない。Git オブジェクト自体は DB バックアップに含まれない。開発リポジトリ、Branch、Worktree も保全し、後からパスを変えないこと。
 
 ## ローカル自己更新
 
-[導入・更新・復旧手順](docs/self-update.md) を参照。対応版を一度手動で導入し、既存 v1 DB を `pnpm managed <初期版の完全SHA>` で管理する。以降は元のディレクトリで `pnpm managed` を使う。採用済み Artifact と更新先コミットを別途端末で確認する。採用だけでは更新されない。更新履歴はデータディレクトリの `updates/history.jsonl` に残る。通常の `pnpm start` では自己更新できない。
+初回導入と旧 Updater からの切替には人間の操作が必要。対応版を導入した後は同じディレクトリで `pnpm managed` を使う。通常の `pnpm start` では自己更新できない。Releases に稼働コミット、適用元の記録、更新・失敗・復旧・ロールバック履歴を表示する。元の履歴はデータディレクトリの `updates/history.jsonl` に残る。
 
 ## 保存と移管
 
@@ -101,6 +109,8 @@ CLI の結果を採用しても、Git merge、push、deploy は行わない。�
 - `src/server/store.ts`: SQLite 永続化、状態遷移、ログ、Artifact と Asset
 - `src/server/engine.ts`: スケジューラー、Execution、停止と再開
 - `src/server/harness.ts`: Demo / Codex CLI adapter
+- `src/server/git.ts`: 専用 Worktree、コミットと Push
+- `src/updater/`: 管理起動、リリース検証、切替と履歴
 - `src/server/api.ts`: ローカル REST API
 - `src/web/`: Dashboard
 - `tests/`: 回帰テスト

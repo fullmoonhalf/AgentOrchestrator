@@ -6,7 +6,10 @@ import { tmpdir } from "node:os";
 import { verifyRelease, type Release } from "./release.ts";
 import { fingerprint, readState } from "./state.ts";
 
-export function launch(release: Release, dir: string) {
+export type Respond = (error?: string) => void;
+export type ApplyHandler = (request: import("../domain/model.ts").ApplyRequest, respond: Respond) => void;
+
+export function launch(release: Release, dir: string, apply?: ApplyHandler) {
   verifyRelease(release);
   const path = join(dir, "state.sqlite");
   const expected = readState(path, fingerprint);
@@ -26,6 +29,14 @@ export function launch(release: Release, dir: string) {
   let stopping = false;
   child.on("message", (msg: { type: string; path: string }) => {
     if (msg.type === "saved") saved = msg.path;
+  });
+  child.on("message", msg => {
+    if (apply && msg && typeof msg === "object" && "type" in msg && msg.type === "apply" &&
+        "request" in msg && "id" in msg) {
+      apply(msg.request as import("../domain/model.ts").ApplyRequest, error => {
+        if (child.connected) child.send({ type: "apply-result", id: msg.id, error });
+      });
+    }
   });
   const closed = new Promise<number | null>(resolve => {
     child.once("exit", resolve);
@@ -50,7 +61,7 @@ export function launch(release: Release, dir: string) {
   async function ready() {
     if ((await expect("hello")).protocol !== 1) throw new Error("Unsupported release protocol");
     opened = true;
-    const msg = await expect("ready", { type: "open", dir });
+    const msg = await expect("ready", { type: "open", dir, webApply: Boolean(apply) });
     if (msg.digest !== expected || readState(path, fingerprint) !== expected ||
         !/^http:\/\/127\.0\.0\.1:\d+$/.test(msg.address))
       throw new Error("Restored database or listen address mismatch");

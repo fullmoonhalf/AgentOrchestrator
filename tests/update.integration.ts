@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { decisionTarget, type Mission, type State } from "../src/domain/model.ts";
+import { Development } from "../src/server/git.ts";
 import { Store } from "../src/server/store.ts";
 import { readState, fingerprint, lock } from "../src/updater/state.ts";
 
@@ -15,6 +16,7 @@ test("local managed release, rejection, preflight failure, rollback and failed-b
   const cwd = join(temp, "source");
   const dir = join(temp, "data");
   const db = join(dir, "state.sqlite");
+  const repository = join(temp, "development");
   const journal = join(dir, "updates/history.jsonl");
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(ORCH_|GIT_)/.test(k)));
   const options = { cwd, env: { ...env, ORCH_PORT: "0", ORCH_DATA_DIR: dir }, encoding: "utf8" as const };
@@ -66,13 +68,31 @@ test("local managed release, rejection, preflight failure, rollback and failed-b
     decisionTarget(store.get<Mission>("mission", m.id), store.snapshot())!);
   store.createMission({ ...base, intent: "pending" });
   store.createMission({ ...base, intent: "deferred" });
+  // A real local Git pin in a separate repository, invisible to the bootstrap checkout.
+  git("clone", "-q", "--local", "--no-hardlinks", "--", cwd, repository);
+  const dev = new Development(repository, [cwd, dir]);
+  const codeMission = store.createMission({ ...base, agentId: store.createAgent("Fixture", "", "codex").id,
+    development: dev.pin(old) });
+  const task = store.queued()!;
+  const execution = store.start(task);
+  const workspace = dev.prepare(store, codeMission, task, execution);
+  appendFileSync(join(workspace.cwd, "index.html"), "\n<!-- approved web release -->\n");
+  const webCommit = dev.finish(workspace);
+  const output = store.success(execution, "Fixture only", webCommit);
+  const artifact = store.finalize(codeMission.id, "accepted", "",
+    decisionTarget(store.get<Mission>("mission", codeMission.id), store.snapshot())!);
+  const request = { from: old, approval: "apply", missionId: codeMission.id, artifactId: artifact.id,
+    executionId: execution.id, output, commit: webCommit };
   const initial = fingerprint(store.db);
   store.close();
 
   // Exercise the same TTY confirmation as an operator. No unattended approval flag.
-  function session(pin = "") {
+  function session(pin = "", startDir = cwd) {
     const bridge = "import os,pty,sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))";
-    const proc = spawn("python3", ["-c", bridge, "pnpm", "managed", ...(pin ? [pin] : [])], options);
+    const proc = spawn("python3", ["-c", bridge, "pnpm", "managed", ...(pin ? pin.split(" ") : [])], {
+      ...options, cwd: startDir, env: { ...options.env, ORCH_CODEX_WORKSPACE: repository,
+        ORCH_CODEX_ENABLED: "1", ORCH_CODEX_WRITE: "1" },
+    });
     let output = "";
     for (const pipe of [proc.stdout, proc.stderr]) pipe.on("data", b => { output += b.toString(); });
     let ended = false;
@@ -145,8 +165,12 @@ test("local managed release, rejection, preflight failure, rollback and failed-b
   assert.notEqual(later, initial);
   assert.ok((await fetch(address + "/api/shutdown", { method: "POST" })).ok);
   assert.equal(await first.exit, 0);
+  // Simulate a power loss after approval and before a pending release was persisted.
+  appendFileSync(journal, JSON.stringify({ at: new Date().toISOString(), phase: "approved",
+    action: "apply", commit: fails, id: "lost-preflight" }) + "\n");
   first = session();
   await first.prompt();
+  assert.equal(log().findLast(e => e.id === "lost-preflight").phase, "interrupted");
   const restarted = log().at(-1).address;
   assert.equal(await running(restarted), next);
   const queue = async (title: string) => {
@@ -214,10 +238,42 @@ test("local managed release, rejection, preflight failure, rollback and failed-b
   await second.until('"phase":"recovered"');
   await second.prompt();
   assert.equal(await running(log().findLast(e => e.phase === "verified").address), old);
+  const recovered = log().findLast(e => e.phase === "verified").address;
+  const previousId = log().findLast(e => e.phase === "recovered").id;
+  const beforeWeb = await (await fetch(recovered + "/api/state")).json();
+  const web = (body: object) => fetch(recovered + "/api/updates/apply", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ previousId, ...body }),
+  });
+  assert.equal((await web({ ...request, commit: next })).status, 400);
+  assert.equal((await web({ ...request, artifactId: a.id })).status, 400);
+  assert.equal((await web({ ...request, previousId: "stale" })).status, 400);
+  const acceptedWeb = await web(request);
+  assert.equal(acceptedWeb.status, 202, await acceptedWeb.text());
+  assert.ok(!(await web(request)).ok);
+  await second.until('"phase":"succeeded"');
+  const updated = log().findLast(e => e.phase === "verified").address;
+  const { runtime } = await (await fetch(updated + "/api/state")).json();
+  assert.equal(runtime.commit, webCommit);
+  assert.notEqual(beforeWeb.runtime.buildId, runtime.buildId);
+  assert.equal(await (await fetch(updated + "/build-id.txt")).text(), runtime.buildId);
+  assert.equal(runtime.current.artifactId, artifact.id);
+  assert.equal(runtime.current.output.revision, output.revision);
+  assert.equal(runtime.updates.at(-1).phase, "succeeded");
+  assert.ok(runtime.updates.some((e: { phase: string }) => e.phase === "recovered"));
+  assert.ok(runtime.updates.some((e: { action: string }) => e.action === "rollback"));
+  assert.equal(log().at(-1).via, "web");
   second.send("quit");
   assert.equal(await second.exit, 0);
   assert.equal(readState(db, fingerprint), beforeFailure);
-  assert.deepEqual(log().filter(e => e.phase === "succeeded").map(e => e.commit), [next, old]);
-  console.log("Fixture commits", { old, next, broken, fails, buildFailure });
+  assert.deepEqual(log().filter(e => e.phase === "succeeded").map(e => e.commit), [next, old, webCommit]);
+  const newSource = log().at(-1).next.cwd;
+  const adopted = session("adopt-updater " + webCommit, newSource);
+  await adopted.prompt();
+  assert.equal(await running(log().at(-1).address), webCommit);
+  adopted.send("quit");
+  assert.equal(await adopted.exit, 0);
+  assert.equal(JSON.parse(readFileSync(join(dir, "updates/current.json"), "utf8")).source.cwd, newSource);
+  assert.equal(readState(db, fingerprint), beforeFailure);
+  console.log("Fixture commits", { old, next, broken, fails, buildFailure, webCommit });
   rmSync(temp, { recursive: true, force: true });
 });

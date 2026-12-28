@@ -4,6 +4,7 @@ import { lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync } from 
 import { join, resolve } from "node:path";
 
 export interface Release {
+  delivery?: import("../domain/model.ts").Delivery;
   cwd: string;
   commit: string;
   web: string;
@@ -65,11 +66,11 @@ function pnpm(cwd: string, ...args: string[]) {
   });
 }
 
-export async function prepare(source: string, commit: string) {
-  verifyCommit(source, commit);
+export async function prepare(source: string, commit: string, repository = source) {
+  verifyCommit(repository, commit);
   const cwd = realpathSync(mkdtempSync(resolve(source + "-release-")));
   console.log("Preparing", cwd);
-  git(source, "clone", "--local", "--no-hardlinks", "--no-checkout", "--", source, cwd);
+  git(repository, "clone", "--local", "--no-hardlinks", "--no-checkout", "--", repository, cwd);
   git(cwd, "checkout", "--detach", commit);
   checkTree(cwd, commit);
   await pnpm(cwd, "install", "--offline", "--frozen-lockfile");
