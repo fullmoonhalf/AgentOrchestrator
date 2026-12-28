@@ -7,7 +7,7 @@ import { verifyRelease, type Release } from "./release.ts";
 import { fingerprint, readState } from "./state.ts";
 
 export type Respond = (error?: string) => void;
-export type ApplyHandler = (request: import("../domain/model.ts").ApplyRequest, respond: Respond) => void;
+export type ApplyHandler = (request: import("../domain/model.ts").UpdateRequest, respond: Respond) => void;
 
 export function launch(release: Release, dir: string, apply?: ApplyHandler) {
   verifyRelease(release);
@@ -33,7 +33,7 @@ export function launch(release: Release, dir: string, apply?: ApplyHandler) {
   child.on("message", msg => {
     if (apply && msg && typeof msg === "object" && "type" in msg && msg.type === "apply" &&
         "request" in msg && "id" in msg) {
-      apply(msg.request as import("../domain/model.ts").ApplyRequest, error => {
+      apply(msg.request as import("../domain/model.ts").UpdateRequest, error => {
         if (child.connected) child.send({ type: "apply-result", id: msg.id, error });
       });
     }
@@ -59,9 +59,13 @@ export function launch(release: Release, dir: string, apply?: ApplyHandler) {
   }
 
   async function ready() {
-    if ((await expect("hello")).protocol !== 1) throw new Error("Unsupported release protocol");
+    const hello = await expect("hello");
+    if (hello.workflowVersion !== 1 && readState(path, db => db.prepare(
+      "SELECT 1 FROM records WHERE kind='mission' AND json_type(data,'$.flow')='object' AND json_extract(data,'$.artifactId') IS NULL"
+    ).get())) throw new Error("Release cannot resume active workflows");
+    if (hello.protocol !== 1) throw new Error("Unsupported release protocol");
     opened = true;
-    const msg = await expect("ready", { type: "open", dir, webApply: Boolean(apply) });
+    const msg = await expect("ready", { type: "open", dir, webApply: Boolean(apply), workflowApply: Boolean(apply) });
     if (msg.digest !== expected || readState(path, fingerprint) !== expected ||
         !/^http:\/\/127\.0\.0\.1:\d+$/.test(msg.address))
       throw new Error("Restored database or listen address mismatch");

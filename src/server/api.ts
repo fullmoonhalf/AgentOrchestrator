@@ -1,8 +1,10 @@
 import Fastify from "fastify";
 import { z } from "zod";
 import { Store, TargetConflict } from "./store.ts";
-import type { ApplyRequest, Workspace } from "../domain/model.ts";
-import { approvedDelivery } from "../updater/state.ts";
+import { preview } from "./preview.ts";
+import { currentStep, operations } from "../domain/workflow.ts";
+import type { Mission, UpdateRequest, Workspace } from "../domain/model.ts";
+import { approvedDelivery, workflowEvidence } from "../updater/state.ts";
 import { Engine } from "./engine.ts";
 
 const short = z.string().trim().min(1).max(160);
@@ -13,6 +15,12 @@ const delivery = {
   artifactId: short, missionId: short, executionId: short,
   output: ref, commit: sha,
 };
+const step = z.strictObject({
+  id: short, actor: z.enum(["Agent", "Human", "System"]), action: z.enum(Object.keys(operations) as (keyof typeof operations)[]),
+  objective: short, instruction: z.string().trim().min(1).max(8000),
+  required: z.boolean(), dependsOn: z.array(short).max(32),
+  condition: z.enum(Object.values(operations).map(op => op[1])), requireNote: z.boolean().optional(),
+});
 const intent = z.enum(["requested", "pending", "deferred"]);
 const target = z.strictObject({
   status: z.enum(["queued", "running", "blocked", "review"]),
@@ -27,7 +35,7 @@ export function makeApi(
   save: () => Promise<string>,
   info: () => Record<string, unknown>,
   shutdown?: () => void,
-  apply?: (request: ApplyRequest) => Promise<void>,
+  apply?: (request: UpdateRequest) => Promise<void>,
 ) {
   const app = Fastify({ logger: false, bodyLimit: 1_048_576 });
   app.addHook("onRequest", async (req, reply) => {
@@ -143,12 +151,69 @@ export function makeApi(
         currentState: long.default(""),
         desiredState: long.default(""),
         workflow: long.default(""),
+        steps: z.array(step).min(1).max(32).optional(),
         intent: intent.default("pending"),
         development: z.strictObject({ base: sha }).optional(),
         inputs: z.array(ref).max(100).default([]),
       })
       .parse(req.body);
+    const runtime = store.releases?.();
+    if (x.steps && runtime?.commit && !runtime.workflowApply)
+      throw new TargetConflict("構造化 Workflow の発行前に Updater の移行が必要です。");
     return store.createMission({ ...x, development: x.development && development().pin(x.development.base) });
+  });
+  const previews = new Map<string, Awaited<ReturnType<typeof preview>>>();
+  app.addHook("onClose", async () => {
+    for (const session of previews.values()) await session.close();
+    previews.clear();
+  });
+  app.post("/api/missions/:id/workflow", async (req, reply) => {
+    const { id } = z.object({ id: short }).parse(req.params);
+    const x = z.strictObject({
+      target, stepId: short, feedback: long.optional(), commit: sha.optional(), from: sha.optional(),
+      previousId: short.nullable().optional(),
+      action: z.enum(["confirm", "skip", "run", "approve", "apply", "start", "stop", "retry"]),
+    }).parse(req.body);
+    if (x.action === "apply" && (!apply || !engine.development)) throw new TargetConflict();
+    if (x.action === "stop" && !previews.has(id)) throw new TargetConflict();
+    const request = store.workflowAction(id, x);
+    if (x.action === "start") {
+      const m = store.get<Mission>("mission", id);
+      const attempt = currentStep(m)!.executionId!;
+      try {
+        if (development().repository !== m.development?.repository) throw new TargetConflict();
+        const session = await preview(development().repository, x.commit!, () => {
+          previews.delete(id);
+          store.previewResult(id, attempt, { error: "プレビューが予期せず終了しました。" });
+        });
+        previews.set(id, session);
+        store.previewResult(id, attempt, { ready: session.info });
+        return session.info;
+      } catch (error) {
+        await previews.get(id)?.close();
+        previews.delete(id);
+        store.previewResult(id, attempt, { error: String(error) });
+        throw error;
+      }
+    }
+    if (x.action === "stop") {
+      const session = previews.get(id)!;
+      previews.delete(id);
+      const attempt = currentStep(store.get<Mission>("mission", id))!.executionId!;
+      await session.close();
+      store.previewResult(id, attempt, { stopped: true });
+    }
+    if (request && "operationId" in request) {
+      try {
+        workflowEvidence(store.path, request, development().repository);
+        await apply!(request); // IPC acknowledgement only. Never occupy the worker during drain.
+      } catch (error) {
+        store.reconcileUpdates(true, request.operationId);
+        throw error;
+      }
+      return reply.code(202).send({ operationId: request.operationId });
+    }
+    return { ok: true };
   });
   app.post("/api/missions/:id/intent", (req) => {
     const x = z.object({ intent, target }).parse(req.body);

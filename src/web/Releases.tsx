@@ -1,3 +1,4 @@
+import { currentStep } from "../domain/workflow.ts";
 import { useState } from "react";
 import type { Delivery, Mission, ReleaseStatus, State, UpdateEvent, Workspace } from "../domain/model.ts";
 
@@ -34,14 +35,16 @@ export function Workspaces({ mission, state }: { mission: Mission; state: State 
       <div key={w.executionId} className="release-row">
         <b>{w.result ? "Rev." + w.result.output.revision : state.executions.find(e => e.id === w.executionId)?.status}</b>
         <small>{w.branch} · {w.cwd}</small>
-        {w.parent !== w.base && <small>差し戻し元 {w.parent}</small>}
+        {w.parent !== w.base && <small>{w.parent === w.result?.commit ? "検証元" : "差し戻し元"} {w.parent}</small>}
         {w.result && <><code>{w.result.commit}</code><Diff workspace={w} /></>}
       </div>)}
   </div>;
 }
 
 function status(runtime: ReleaseStatus, d: Delivery) {
-  if (runtime.current?.artifactId === d.artifactId && runtime.current.commit === d.commit) return "適用済み · 稼働中";
+  if (runtime.current?.commit === d.commit && (runtime.current.artifactId === d.artifactId ||
+      ("operationId" in runtime.current && runtime.current.executionId === d.executionId &&
+        runtime.current.missionId === d.missionId))) return "適用済み · 稼働中";
   if (runtime.historyError) return "履歴不明";
   const last = runtime.updates.findLast(u => u.artifactId === d.artifactId && u.commit === d.commit);
   if (!last) return "反映待ち";
@@ -100,12 +103,19 @@ export function Releases({ state, busy, action, open }: {
       <code>{commit ?? "管理外 · コミット未確認"}</code>
       {current ? <>
         <b>{state.missions.find(m => m.id === current.missionId)?.title}</b>
-        <small>Mission {current.missionId} · Artifact {current.artifactId} · Rev.{current.output.revision}</small>
+        <small>Mission {current.missionId} · {!("approvalId" in current) ? "Artifact " + current.artifactId : "反映承認 " + current.approvalId} · Rev.{current.output.revision}</small>
       </> : <small>適用元 Mission は不明です。</small>}
       {updating && <p role="status">更新処理中です。切替時には接続が一時的に切れます。</p>}
       {!runtime.managed && <p>Web 反映には対応版 Updater と開発設定が必要です。</p>}
       {runtime.historyError && <p role="alert">{runtime.historyError}</p>}
     </section>
+    {state.missions.filter(m => m.flow && m.development && !m.artifactId).map(m =>
+      <section className="panel" key={m.id}>
+        <h2>開発 Workflow · {currentStep(m)?.objective ?? "最終確定待ち"}</h2>
+        <button className="link" onClick={() => open(m)}>{m.title} の工程と判断対象を確認 →</button>
+        <code>{m.flow?.result?.commit}</code>
+        {m.flow?.operationId && <small>操作 {m.flow.operationId}</small>}
+      </section>)}
     <section className="panel">
       <h2>採用済みの開発成果</h2>
       {!candidates.length && <p>固定コミットを持つ採用済み成果がありません。</p>}

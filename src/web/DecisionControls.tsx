@@ -1,10 +1,13 @@
 import { useState } from "react";
 import { RefreshCcw, Square } from "lucide-react";
+import { StepActions } from "./Workflow.tsx";
+import { currentStep } from "../domain/workflow.ts";
 import { ReviewDiscussion } from "./ReviewDiscussion.tsx";
 import {
   decisionTarget,
   sameTarget,
   type Mission,
+  type ReleaseStatus,
   type State,
 } from "../domain/model.ts";
 
@@ -16,7 +19,7 @@ export function DecisionControls({
   action,
 }: {
   mission: Mission;
-  state: State;
+  state: State & { runtime?: ReleaseStatus };
   busy: boolean;
   draining: boolean;
   action: (path: string, body: unknown) => Promise<unknown>;
@@ -54,6 +57,7 @@ export function DecisionControls({
 
   const send = (operation: string, body = {}) =>
     action("/missions/" + mission.id + "/" + operation, { ...body, target });
+  const step = currentStep(mission);
   if (target.status === "review") {
     const report = state.assets.find(
       (a) =>
@@ -69,48 +73,50 @@ export function DecisionControls({
       <div className="review-box">
         <h3>成果確認 · Rev.{report.revision}</h3>
         <pre className="asset-text">{report.content}</pre>
-        {agent && (
+        {agent && (!mission.flow || step?.action === "review") && (
           <ReviewDiscussion
-            key={target.taskId}
+            key={target.taskId + target.version}
             target={target}
             turns={turns}
             agent={agent}
             send={send}
             busy={busy}
             canInterrupt={!unavailable}
-            workerBusy={state.executions.some((e) => e.status === "running") ||
+            workerBusy={state.executions.some((e) => e.status === "running" && !e.target) ||
               state.reviewTurns?.some((t) => t.status === "running")}
           />
         )}
-        <h3>Rev.{report.revision} の採否・修正指示</h3>
+        {step && <StepActions mission={mission} runtime={state.runtime!} disabled={busy || answering}
+          feedback={feedback} send={send} />}
+        <h3>{step ? "判断メモ・修正指示" : "Rev." + report.revision + " の採否・修正指示"}</h3>
         {answering && <small>回答の完了または中断後に判断できます。</small>}
         <textarea
           value={feedback}
-          disabled={busy}
+          disabled={busy || step?.status === "running"}
           onChange={(e) => setFeedback(e.target.value)}
-          placeholder="修正指示、またはAgentに引き継ぐ教訓"
+          placeholder={step ? "判断の理由、または差し戻す場合の修正指示" : "修正指示、またはAgentに引き継ぐ教訓"}
         />
         <div className="actions">
-          <button
+          {!step && <button
             disabled={busy || answering}
             className="btn primary"
             onClick={() => send("finalize", { outcome: "accepted", feedback })}
           >
-            Rev.{report.revision} を採用
-          </button>
+            {mission.flow ? "採用して Mission を完了" : "Rev." + report.revision + " を採用"}
+          </button>}
           <button
-            disabled={busy || answering || !feedback.trim()}
+            disabled={busy || answering || step?.status === "running" || !feedback.trim()}
             className="btn"
             onClick={() => send("revise", { instruction: feedback })}
           >
             差し戻し
           </button>
           <button
-            disabled={busy || answering}
+            disabled={busy || answering || step?.status === "running"}
             className="btn"
-            onClick={() => send("finalize", { outcome: "rejected", feedback })}
+            onClick={() => send("finalize", { outcome: step ? "cancelled" : "rejected", feedback })}
           >
-            不採用
+            {step ? "Mission を取り消し" : "不採用"}
           </button>
         </div>
       </div>
@@ -119,6 +125,11 @@ export function DecisionControls({
   return (
     <>
       <h3>Controls</h3>
+      {target.status === "blocked" && mission.flow?.result && <>
+        <textarea value={feedback} placeholder="先頭工程への修正指示" onChange={e => setFeedback(e.target.value)} />
+        <button className="btn" disabled={busy || !feedback.trim()}
+          onClick={() => send("revise", { instruction: feedback })}>差し戻し</button>
+      </>}
       {target.executionId && <small>Execution {target.executionId}</small>}
       <div className="actions">
         {target.status === "queued" && (
@@ -155,6 +166,11 @@ export function DecisionControls({
             <Square size={14} /> 中断
           </button>
         )}
+        {target.status === "blocked" && step && !step.required &&
+          <button className="btn" disabled={busy} onClick={() => {
+            if (confirm("失敗または中断の影響を確認し、この任意工程を省略しますか？"))
+              void send("workflow", { stepId: step.id, action: "skip", feedback });
+          }}>この工程を省略</button>}
         {target.status === "blocked" && (
           <button
             className="btn"

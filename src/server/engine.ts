@@ -1,3 +1,4 @@
+import { currentStep } from "../domain/workflow.ts";
 import type { Development } from "./git.ts";
 import { Store, TargetConflict } from "./store.ts";
 import type { Harness } from "./harness.ts";
@@ -82,7 +83,9 @@ export class Engine {
             this.store.event(type, msg, mission.id, execution.id),
         });
         if (controller.signal.aborted) throw new Error("中断指示");
-        this.store.success(execution, report, workspace && this.development!.finish(workspace));
+        const commit = workspace && (currentStep(mission)?.action === "verify"
+          ? this.development!.verified(workspace) : this.development!.finish(workspace));
+        this.store.success(execution, report, commit);
       } catch (e) {
         this.store.fail(
           execution,

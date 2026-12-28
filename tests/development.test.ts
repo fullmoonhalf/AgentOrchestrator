@@ -206,3 +206,48 @@ test("Releases renders the fixed review, update states and only accepted deliver
   artifact.outcome = "rejected";
   assert.doesNotMatch(html(), /main に Push/);
 });
+
+test("software Agent verification uses read-only CLI in a separate checkout pinned to the implementation", async t => {
+  const { software } = await import("../src/domain/workflow.ts");
+  const { input, post, run, store, target, dir, engine } = setup(t);
+  const m = (await post("missions", { ...input, steps: software })).json();
+  const impl = await run();
+  assert.ok(impl.result);
+  const real = engine.harnesses.codex;
+  engine.harnesses.codex = { async run(r) {
+    writeFileSync(join(r.workspace!, "app"), "unexpected change");
+    return "Mock\nVERIFIED";
+  } };
+  await run();
+  assert.equal(target(m).status, "blocked");
+  store.retry(m.id, target(m));
+  engine.harnesses.codex = real;
+  writeFileSync(join(dir, "mock-cli"), `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv;
+if (!args.includes("read-only") || args.includes("workspace-write") ||
+    fs.readFileSync("app", "utf8") !== "base+changed") process.exit(2);
+let input = "";
+process.stdin.on("data", d => input += d);
+process.stdin.on("end", () => {
+  if (!input.includes("VERIFIED") || !input.includes("mock report")) process.exit(3);
+  fs.writeFileSync(args[args.indexOf("-o") + 1], "Mock verification\\nVERIFIED");
+});`);
+  const verified = await run();
+  assert.equal(target(m).status, "review");
+  assert.equal(verified.result?.commit, impl.result.commit);
+  assert.notEqual(impl.cwd, verified.cwd);
+  assert.equal(verified.result?.output.revision, 2);
+  const path = "missions/" + m.id + "/workflow";
+  const stale = { stepId: "review", target: target(m), action: "confirm", commit: impl.result.commit };
+  assert.equal((await post(path, { ...stale, commit: impl.base })).statusCode, 409);
+  assert.equal((await post(path, stale)).statusCode, 200);
+  store.revise(m.id, "request changes", target(m));
+  const revised = store.start(store.queued()!);
+  const current = store.get<Mission>("mission", m.id);
+  const tree = engine.development!.prepare(store, current, store.get("task", revised.taskId), revised);
+  assert.equal(tree.parent, impl.result.commit);
+  assert.equal(readFileSync(join(tree.cwd, "app"), "utf8"), "base+changed");
+  store.fail(revised, "fixture stopped", "cancelled");
+  assert.equal((await post(path, stale)).statusCode, 409);
+});

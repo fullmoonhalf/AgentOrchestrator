@@ -916,3 +916,28 @@ textarea {
   max-height: 420px;
   overflow: auto;
 }
+
+.workflow {
+  display: grid;
+  gap: 9px;
+  margin: 14px 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.workflow details {
+  background: #f6f8fa;
+  border-left: 3px solid #c9d2db;
+  border-radius: 5px;
+  padding: 10px 12px;
+}
+.workflow summary { cursor: pointer; font-weight: 550; }
+.workflow summary b { font-size: 12px; margin-left: 6px; }
+.workflow small { display: block; margin: 6px 0; color: #516174; }
+.workflow label { margin-top: 10px; }
+.workflow .waiting { border-color: #d88d14; background: #fff7e6; }
+.workflow .running, .workflow .queued { border-color: #4981da; background: #edf4ff; }
+.workflow .completed { border-color: var(--teal); }
+.workflow .completed summary b, .workflow a { color: var(--teal); }
+.workflow .failed, .workflow .interrupted { border-color: #bd4152; background: #fff0f1; }
+.workflow .skipped { border-left-style: dashed; color: #596b80; }
+.workflow p { white-space: pre-wrap; margin: 6px 0; }

@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { createInterface } from "node:readline/promises";
-import { approvedDelivery, accepted, fingerprint, lock, readState } from "./state.ts";
+import { workflowEvidence, approvedDelivery, accepted, fingerprint, lock, readState } from "./state.ts";
 import { checkTree, inspect, prepare, verifyCommit, verifyRelease, type Release } from "./release.ts";
-import type { ApplyRequest } from "../domain/model.ts";
+import type { UpdateRequest } from "../domain/model.ts";
 import { releaseStatus } from "./history.ts";
 import { launch, type Respond } from "./server.ts";
 
@@ -99,9 +99,9 @@ async function start(release: Release, id: string) {
         request.from !== state.current.commit || !process.env.ORCH_CODEX_WORKSPACE)
       return respond("更新できません。稼働版と更新状況を確認してください。");
     const history = releaseStatus(dir, state.current.commit, true);
-    if (history.historyError || (history.updates.at(-1)?.id ?? null) !== request.previousId)
+    if (history.historyError || ("operationId" in request && history.updates.some(u => u.id === request.operationId)) || (history.updates.at(-1)?.id ?? null) !== request.previousId)
       return respond("更新履歴が変わりました。再確認してください。");
-    switching = switchRelease(["apply", request.artifactId, request.commit], { request, respond })
+    switching = switchRelease(["apply", request.artifactId ?? "", request.commit], { request, respond })
       .catch(e => {
         console.error(e);
         process.exitCode = 1;
@@ -120,14 +120,15 @@ async function start(release: Release, id: string) {
 }
 
 let switching: Promise<void> | undefined;
-async function switchRelease(args: string[], web?: { request: ApplyRequest; respond: Respond }) {
+async function switchRelease(args: string[], web?: { request: UpdateRequest; respond: Respond }) {
   const [action, artifactId] = args;
   const rollback = action === "rollback";
   const commit = args.at(-1)!;
-  const id = randomUUID();
+  const workflow = web && "operationId" in web.request ? web.request : undefined;
+  const id = workflow?.operationId ?? randomUUID();
   const from = state.current;
   const info = {
-    id, action, from, commit, artifactId: rollback ? undefined : artifactId, via: web ? "web" : "terminal",
+    id, action, from, commit, artifactId: rollback || workflow ? undefined : artifactId, via: web ? "web" : "terminal",
     missionId: web?.request.missionId, revision: web?.request.output?.revision,
   };
   let acknowledged = false;
@@ -141,7 +142,10 @@ async function switchRelease(args: string[], web?: { request: ApplyRequest; resp
       verifyRelease(previous);
     }
     if (from.commit === commit) throw new Error("Already running this commit");
-    const evidence = rollback ? undefined : accepted(db, artifactId!);
+    const readEvidence = () => workflow
+      ? workflowEvidence(db, workflow, process.env.ORCH_CODEX_WORKSPACE!)
+      : accepted(db, artifactId!);
+    const evidence = rollback ? undefined : readEvidence();
     const w = evidence?.workspace;
     if (!rollback && !w && readState(db, db => db.prepare(
       "SELECT 1 FROM records WHERE kind='workspace' AND json_extract(data,'$.result.commit')=?",
@@ -150,8 +154,9 @@ async function switchRelease(args: string[], web?: { request: ApplyRequest; resp
     if (!repository || (w && (w.repository !== repository || commit !== w.result?.commit)))
       throw new Error("Development repository or pin mismatch");
     if (!rollback) verifyCommit(repository, commit);
-    const delivery = web ? approvedDelivery(db, web.request, repository) :
-      w && evidence ? approvedDelivery(db, {
+    const delivery = evidence && "delivery" in evidence ? evidence.delivery :
+      web && !("operationId" in web.request) ? approvedDelivery(db, web.request, repository) :
+      w && evidence && "artifactId" in evidence ? approvedDelivery(db, {
         artifactId: evidence.artifactId, missionId: evidence.missionId, executionId: w.executionId,
         output: evidence.target.output!, commit,
       }, repository) : undefined;
@@ -169,7 +174,7 @@ async function switchRelease(args: string[], web?: { request: ApplyRequest; resp
     verifyRelease(state.source);
     verifyRelease(from);
     verifyRelease(next);
-    if (evidence && JSON.stringify(accepted(db, artifactId!)) !== JSON.stringify(evidence))
+    if (evidence && JSON.stringify(readEvidence()) !== JSON.stringify(evidence))
       throw new Error("Decision changed");
     const pending = { id, next };
     state = persist({ ...state, pending });

@@ -103,6 +103,21 @@ pnpm managed adopt-updater <適用後のcurrent.commitの完全SHA>
 - 起動元が新パスなら、原因を解消して新 `source.cwd` で `pnpm managed` を使う。`adopt-updater` は繰り返さない。
 - 記録に矛盾がある場合は起動を保留し、ファイルを編集・削除せず人間が調査する。未完了の切替や直前のサーバーへの切り戻しは[障害と復旧](#障害と復旧)を参照。ロールバックでも Updater の起動元と DB は戻らない。開発 Mission を認識できない旧版に戻す前に待機中の仕事を確認し、旧版で開発 Mission を実行・確定しない。
 
+## 構造化 Workflow への移行
+
+管理起動のサーバーと Updater の両方に対応が必要。既存の更新プロトコル v1 と DB v1 を継続する。手動で DB の書き換えを行わない。
+
+1. 既存環境では、まず従来の単一 Task の Mission で対応版をレビューし、Artifact を確定する。実行中・待機中の仕事、更新の pending、稼働 SHA とバックアップを確認する。旧 Updater と旧サーバーを残しておく。
+2. [既存環境からの移行手順](#既存の管理環境からの初回移行)のとおり採用済み Artifact と固定 SHA で対応サーバーを適用し、正常停止・保全後に、適用先のクリーンなディレクトリで `pnpm managed adopt-updater <適用した完全SHA>` を一度実行する。以前に Web 更新対応版へ移行済みの場合も、今回の対応版を起動元にする必要がある。新規導入で対応版を起動元にした場合は adopt-updater 不要。
+3. `status` とブラウザー再読み込み後の `GET /api/state` を確認する。稼働 SHA、履歴と既存成果が一致し、開発設定有効時に runtime.managed と runtime.workflowApply がともに true になってから[開発 Workflow](workflows.md)を発行する。以後はこの起動元で引数なしの `pnpm managed` を使う。
+4. 未確定の構造化 Mission がある間、対応 Updater は Workflow 非対応サーバーへの DB 引き渡しを拒否する。切り戻し先にも対応版を用意する。旧 Updater での起動、並行起動、旧 DB への上書き復元は行わない。切替途中で拒否された場合は[障害と復旧](#障害と復旧)に従い、保持している対応版に復旧する。
+
+### 反映承認と最終確定の分離
+
+構造化した開発 Mission に限り、確認済み Artifact の代わりに明示された反映承認を使える。Mission の工程操作からのみ申請できる。従来の Web API、端末の apply、Push の Artifact 要件は変わらない。
+
+サーバーと Updater が、工程の順序、実装と検証の Execution・Workspace、報告の固定 Revision、レビュー、プレビューの完了または省略、反映承認の Execution、稼働 SHA、履歴、反映操作 ID を照合する。事前検証後にも再照合する。Updater は反映操作 ID を履歴と適用元に記録する。サーバーは受付応答だけを待ち、切替の終了を待つ Worker を作らない。稼働版と成功記録の照合は再開後に行う。反映の成功、受入確認、最終確定はそれぞれ独立した記録となる。
+
 ## Web からの更新
 
 - [開発 Mission の設定](../README.md#開発-mission-と-git)で起動する。Releases で採用済み成果の Artifact、Revision、起点、差分、完全 SHA、現在の稼働 SHA を照合し、「稼働環境に反映」で明示的に承認する。端末での二重入力は不要。開発リポジトリからローカル clone を作成するため、元のリポジトリへの Fetch は不要。

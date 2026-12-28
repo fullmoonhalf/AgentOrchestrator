@@ -4,7 +4,7 @@ import { lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync } from 
 import { join, resolve } from "node:path";
 
 export interface Release {
-  delivery?: import("../domain/model.ts").Delivery;
+  delivery?: import("../domain/model.ts").ReleaseStatus["current"];
   cwd: string;
   commit: string;
   web: string;

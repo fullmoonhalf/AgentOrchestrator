@@ -1,3 +1,5 @@
+import { currentStep, defineWorkflow, dependenciesMet } from "../domain/workflow.ts";
+import { sameTarget, type AssetRef, type UpdateRequest } from "../domain/model.ts";
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import type { Delivery, Workspace, Artifact, Asset, Execution, Mission, Product, Project, Task } from "../domain/model.ts";
@@ -101,4 +103,73 @@ export function approvedDelivery(path: string, request: Delivery, repository: st
       evidence.workspace.result?.commit !== request.commit)
     throw new Error("採用済み成果と Git コミットの対応を確認してください。");
   return { artifactId: evidence.artifactId, missionId, executionId: target.executionId!, output, commit: request.commit };
+}
+
+// Separate authority from accepted(). This proof cannot authorize Git Push or terminal apply.
+export function workflowEvidence(path: string, request: WorkflowRequest, repository: string) {
+  return readState(path, db => {
+    const get = <T>(kind: string, id: string): T => {
+      const r = db.prepare("SELECT data FROM records WHERE kind=? AND id=?").get(kind, id);
+      if (!r) throw new Error("Missing workflow evidence: " + kind);
+      return JSON.parse(String(r.data));
+    };
+    const { missionId, commit, executionId, output, operationId, approvalId } = request;
+    const m = get<Mission>("mission", missionId);
+    const flow = m.flow;
+    const step = currentStep(m);
+    const a = flow?.approval;
+    if (!flow || !a || m.id !== missionId || !m.development || m.artifactId || m.status !== "review" ||
+        m.intent !== "requested" || request.approval !== "apply" || request.artifactId !== undefined ||
+        flow.operationId !== operationId || step?.action !== "apply" || step.status !== "running" ||
+        step.executionId !== operationId || !dependenciesMet(flow, step) || a.id !== approvalId ||
+        a.commit !== commit || a.from !== request.from || a.previousId !== request.previousId ||
+        a.target.status !== "review" || !sameRef(a.target.output, output) || a.target.executionId !== executionId ||
+        flow.result?.commit !== commit || flow.result.taskId !== a.target.taskId ||
+        flow.result.executionId !== executionId || !sameRef(flow.result.output, output))
+      throw new Error("Invalid workflow approval");
+    const definitions = defineWorkflow(flow.steps, true).steps;
+    for (const [i, s] of flow.steps.entries()) {
+      if (s.id !== definitions[i]?.id) throw new Error("Invalid workflow order");
+      if (s === step) break;
+      if (s.action === "preview" && !s.required && s.status === "skipped") continue;
+      if (s.status !== "completed" || !s.executionId || !s.taskId) throw new Error("Incomplete prerequisite");
+      const e = get<Execution>("execution", s.executionId);
+      const task = get<Task>("task", s.taskId);
+      if (e.id !== s.executionId || e.status !== "completed" || e.missionId !== missionId ||
+          task.id !== s.taskId || task.missionId !== missionId || task.status !== "completed" ||
+          task.stepId !== s.id || e.taskId !== task.id || task.actor !== s.actor)
+        throw new Error("Inconsistent workflow execution");
+      if (s.actor === "Human" && (!e.target || (s.requireNote && !e.note?.trim()) || e.target.taskId !== a.target.taskId ||
+          e.target.executionId !== executionId || !sameRef(e.target.output, output) || e.commit !== commit ||
+          (s.action === "approve" && (e.id !== approvalId || e.release?.from !== request.from ||
+            e.release.previousId !== request.previousId || !sameTarget(a.target, e.target)))))
+        throw new Error("Inconsistent human decision");
+      if (s.actor === "Agent") {
+        const w = get<Workspace>("workspace", e.id);
+        if (!task.output || w.executionId !== e.id || w.missionId !== missionId ||
+            w.repository !== repository || m.development.repository !== repository || w.base !== m.development.base ||
+            w.result?.commit !== commit || !sameRef(w.result.output, task.output) ||
+            get<Asset>("asset", task.output.assetId + ":" + task.output.revision).kind !== "report" ||
+            (s.action === "verify" && (e.id !== executionId || task.id !== a.target.taskId ||
+              w.parent !== commit || !sameRef(task.output, output))))
+          throw new Error("Inconsistent workflow workspace");
+      }
+    }
+    const applying = get<Execution>("execution", operationId);
+    const applyingTask = get<Task>("task", applying.taskId);
+    if (applying.id !== operationId || applyingTask.missionId !== m.id || applyingTask.status !== "running" ||
+        applyingTask.stepId !== step.id || applyingTask.actor !== "System" ||
+        applying.target?.taskId !== a.target.taskId || applying.target.version !== a.target.version + 1 ||
+        applying.status !== "running" || applying.missionId !== missionId || applying.taskId !== step.taskId ||
+        applying.commit !== commit || applying.target?.executionId !== executionId ||
+        applying.target.version + 1 !== m.version || !sameRef(applying.target.output, output))
+      throw new Error("Inactive workflow request");
+    const delivery = { missionId, commit, executionId, output, operationId, approvalId };
+    return { missionId, target: a.target, workspace: get<Workspace>("workspace", executionId), delivery, approval: a };
+  });
+}
+
+type WorkflowRequest = Extract<UpdateRequest, { approvalId: string }>;
+function sameRef(a: AssetRef | null, b: AssetRef) {
+  return a?.assetId === b.assetId && a.revision === b.revision && Number.isSafeInteger(a.revision) && a.revision > 0;
 }

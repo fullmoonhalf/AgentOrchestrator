@@ -4,6 +4,7 @@ import { mkdirSync, realpathSync } from "node:fs";
 import { isAbsolute, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { now, type Delivery, type Execution, type Mission, type PushAttempt, type Task, type Workspace } from "../domain/model.ts";
+import { currentStep } from "../domain/workflow.ts";
 import { verifyCommit } from "../updater/release.ts";
 import { approvedDelivery } from "../updater/state.ts";
 import { Store, TargetConflict } from "./store.ts";
@@ -55,26 +56,33 @@ export class Development {
         throw new Error("差し戻し元のコミットが不明です。");
       parent = w.result.commit;
     }
+    const verify = currentStep(m)?.action === "verify";
+    if (verify && parent !== m.flow?.result?.commit) throw new TargetConflict();
     const branch = "mission/" + m.id + "/" + e.id;
     const cwd = resolve(repository + "-mission-" + e.id);
     const w: Workspace = { executionId: e.id, missionId: m.id, repository, cwd, branch, base, parent };
     store.reserveWorkspace(e, w);
     verifyCommit(repository, parent);
     mkdirSync(cwd, { mode: 0o700 }); // exclusive, never clean or reuse an older attempt
-    git(repository, "worktree", "add", "-b", branch, "--", cwd, base);
-    this.check(w);
+    git(repository, "worktree", "add", "-b", branch, "--", cwd, verify ? parent : base);
+    this.check(w, verify ? parent : base);
     // Carry the reviewed tree forward, without publishing rejected intermediate history.
-    if (parent !== base)
+    if (!verify && parent !== base)
       git(cwd, "restore", "--source=" + parent, "--staged", "--worktree", "--", ".");
     return w;
   }
-  private check(w: Workspace) {
+  verified(w: Workspace) {
+    this.check(w, w.parent);
+    if (git(w.cwd, "status", "--porcelain")) throw new Error("検証対象に変更があります。");
+    return w.parent;
+  }
+  private check(w: Workspace, expected = w.base) {
     if (realpathSync(w.cwd) !== w.cwd ||
         realpathSync(git(w.cwd, "rev-parse", "--show-toplevel")) !== w.cwd ||
         git(w.cwd, "rev-parse", "--path-format=absolute", "--git-common-dir") !==
           git(this.repository, "rev-parse", "--path-format=absolute", "--git-common-dir") ||
         git(w.cwd, "symbolic-ref", "HEAD") !== "refs/heads/" + w.branch ||
-        git(w.cwd, "rev-parse", "HEAD") !== w.base)
+        git(w.cwd, "rev-parse", "HEAD") !== expected)
       throw new Error("Workspace の起点または Branch が変わりました。手動確認が必要です。");
   }
   finish(w: Workspace) {

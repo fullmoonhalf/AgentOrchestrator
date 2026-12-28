@@ -1,3 +1,6 @@
+import { conditionLabel, currentStep, defineWorkflow, dependenciesMet, type StepDefinition, type WorkflowAction, type Workflow } from "../domain/workflow.ts";
+import { advance, checkApplied, checkCompletion, decide, finishExternal, previewStopped } from "./workflow.ts";
+import type { ReleaseStatus } from "../domain/model.ts";
 import { DatabaseSync, backup } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, renameSync, rmSync } from "node:fs";
@@ -34,7 +37,7 @@ export class TargetConflict extends Error {
 
 export class Store {
   readonly db: DatabaseSync;
-  constructor(readonly path: string) {
+  constructor(readonly path: string, readonly releases?: () => ReleaseStatus) {
     mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
     const version = this.db.prepare("PRAGMA user_version").get()?.user_version;
@@ -190,7 +193,7 @@ export class Store {
       | "intent"
       | "inputs"
       | "development"
-    >,
+    > & { steps?: StepDefinition[] },
   ): Mission {
     return this.atomic(() => {
       this.get<Project>("project", input.projectId);
@@ -207,8 +210,10 @@ export class Store {
           throw new Error("Input is not in this Product");
         this.asset(r);
       }
+      const { steps, ...fields } = input;
       const m: Mission = {
-        ...input,
+        ...fields,
+        flow: steps && defineWorkflow(steps, Boolean(input.development)),
         id: id(),
         origin: "human",
         status: "queued",
@@ -218,16 +223,17 @@ export class Store {
         version: 0,
         outcome: null,
       };
-      this.put("mission", m.id, m);
-      this.addTask(m.id, m.objective, null);
+      const created = m.flow ? advance(this, m) : this.put("mission", m.id, m);
+      if (!m.flow) this.addTask(m.id, m.objective, null);
       this.event("mission.created", m.title, m.id);
-      return m;
+      return created;
     });
   }
   addTask(
     missionId: string,
     objective: string,
     dependsOn: string | null,
+    step?: StepDefinition,
   ): Task {
     const t: Task = {
       id: id(),
@@ -235,12 +241,13 @@ export class Store {
       objective,
       status: "queued",
       dependsOn,
+      ...(step && { stepId: step.id, actor: step.actor }),
       output: null,
       createdAt: now(),
     };
     return this.put("task", t.id, t);
   }
-  private setMission(
+  setMission(
     m: Mission,
     status: MissionStatusLike,
     extra: Partial<Mission> = {},
@@ -284,6 +291,11 @@ export class Store {
     });
   }
   private runnable(t: Task, m: Mission) {
+    if (m.flow) {
+      const s = currentStep(m);
+      if (!s || s.status !== "queued" || s.actor !== "Agent" || s.taskId !== t.id ||
+          s.id !== t.stepId || !dependenciesMet(m.flow, s)) return false;
+    }
     return (
       t.status === "queued" &&
       m.status === "queued" &&
@@ -303,7 +315,7 @@ export class Store {
       const m = this.get<Mission>("mission", t.missionId);
       if (candidate.missionId !== m.id || !this.runnable(t, m))
         throw new TargetConflict();
-      this.setMission(m, "running");
+
       this.put("task", t.id, { ...t, status: "running" });
       const e: Execution = {
         id: id(),
@@ -314,6 +326,12 @@ export class Store {
         endedAt: null,
         error: null,
       };
+      const step = currentStep(m);
+      if (step) {
+        step.status = "running";
+        step.executionId = e.id;
+      }
+      this.setMission(m, "running");
       this.put("execution", e.id, e);
       this.event("execution.started", t.objective, m.id, e.id);
       return e;
@@ -348,6 +366,10 @@ export class Store {
   success(e: Execution, report: string, commit?: string) {
     return this.atomic(() => {
       const { m, t } = this.running(e);
+      const step = currentStep(m);
+      if (step && (!report.trim() || step.executionId !== e.id ||
+          (step.action === "verify" && (!/(?:^|\n)VERIFIED$/.test(report.trim()) || commit !== m.flow?.result?.commit))))
+        throw new Error("工程の完了条件未達: " + conditionLabel(step) + "\n" + report.slice(-4000));
       const ref = this.addAsset(
         m.title + " — 成果案",
         "report",
@@ -368,8 +390,12 @@ export class Store {
         status: "completed",
         endedAt: now(),
       });
-      this.setMission(m, "review");
-      this.event("execution.completed", "成果確認待ち", m.id, e.id);
+      if (step) {
+        step.status = "completed";
+        m.flow!.result = { taskId: t.id, executionId: e.id, output: ref, commit };
+        advance(this, m);
+      } else this.setMission(m, "review");
+      this.event("execution.completed", step?.objective ?? "成果確認待ち", m.id, e.id);
       return ref;
     });
   }
@@ -390,6 +416,11 @@ export class Store {
         ...t,
         status: status === "cancelled" ? "cancelled" : "failed",
       });
+      const step = currentStep(m);
+      if (step) {
+        step.status = status;
+        step.error = message;
+      }
       this.setMission(m, "blocked", { outcome: message });
       this.event("execution." + status, message, m.id, e.id);
     });
@@ -406,12 +437,67 @@ export class Store {
         this.endReview(turn.id, { status: "interrupted", error: "前回の回答生成が途中で停止しました。" });
     for (const e of this.all<Execution>("execution").filter(
       (e) => e.status === "running",
-    ))
+    )) {
+      const m = this.get<Mission>("mission", e.missionId);
+      const step = currentStep(m);
+      if (step?.executionId === e.id && step.status === "running" && step.actor !== "Agent") {
+        if (step.action === "apply") continue; // Reconcile by updater operation, never replay.
+        this.atomic(() => finishExternal(this, m, step, "interrupted", "プレビューが中断されました。"));
+        continue;
+      }
       this.fail(
         e,
         "前回の実行が途中で停止した可能性があります。外部操作の成否を確認してから再試行してください。",
         "interrupted",
       );
+    }
+    this.reconcileUpdates(true);
+  }
+  reconcileUpdates(restart = false, operationId?: string) {
+    const rows = this.db.prepare("SELECT data FROM records WHERE kind='execution' AND json_extract(data,'$.status')='running' AND json_type(data,'$.target')='object'").all();
+    for (const { data } of rows) {
+      const execution: Execution = JSON.parse(String(data));
+      if (operationId && execution.id !== operationId) continue;
+      const m = this.get<Mission>("mission", execution.missionId);
+      const step = currentStep(m);
+      if (step?.action !== "apply" || step.status !== "running" || m.artifactId || m.flow?.operationId !== execution.id) continue;
+      const runtime = this.releases?.();
+      if (!runtime || runtime.historyError) continue;
+      const item = runtime.updates.findLast(u => u.id === m.flow!.operationId);
+      if (!item && !restart) continue;
+      if (item?.phase === "succeeded") {
+        try { checkApplied(m, runtime); }
+        catch {
+          this.atomic(() => finishExternal(this, m, step, "interrupted", "稼働版と反映記録が不一致です。"));
+          continue;
+        }
+        this.atomic(() => finishExternal(this, m, step, "completed"));
+      } else if (!item || ["failed", "cancelled", "interrupted", "recovered"].includes(item.phase)) {
+        this.atomic(() => finishExternal(this, m, step, item?.phase === "failed" ? "failed" : "interrupted",
+          item?.error ?? "反映の成否と稼働状況を確認してください。"));
+      }
+    }
+  }
+  workflowAction(mid: string, action: WorkflowAction) {
+    return this.atomic(() => {
+      const m = this.checkTarget(mid, action.target, action.action === "skip" ? ["review", "blocked"] : ["review"]);
+      this.settledHistory(mid);
+      return decide(this, m, action);
+    });
+  }
+  previewResult(mid: string, executionId: string, result: { ready: NonNullable<Workflow["preview"]> } | { error: string } | { stopped: true }) {
+    this.atomic(() => {
+      const m = this.get<Mission>("mission", mid);
+      const s = currentStep(m);
+      if (s?.action !== "preview" || s.status !== "running" || s.executionId !== executionId)
+        throw new TargetConflict();
+      if ("error" in result) return finishExternal(this, m, s, "failed", result.error);
+      if ("stopped" in result) return previewStopped(this, m, s);
+      const preview = result.ready;
+      m.flow!.preview = preview;
+      this.setMission(m, "review");
+      this.event("preview.ready", JSON.stringify(preview), mid, executionId);
+    });
   }
   private settledHistory(mid: string) {
     const turns = this.all<ReviewTurn>("reviewTurn").filter((t) => t.missionId === mid);
@@ -422,6 +508,7 @@ export class Store {
   startReview(mid: string, target: DecisionTarget, question: string, previousTurnId: string | null) {
     return this.atomic(() => {
       const mission = this.checkTarget(mid, target, ["review"]);
+      if (mission.flow && currentStep(mission)?.action !== "review") throw new TargetConflict();
       const history = this.settledHistory(mid).filter((t) => sameTarget(t.target, target));
       if ((history.at(-1)?.id ?? null) !== previousTurnId)
         throw new TargetConflict("対話履歴が更新されました。確認してから質問してください。");
@@ -464,6 +551,11 @@ export class Store {
     return this.atomic(() => {
       const m = this.checkTarget(mid, target, ["blocked"]);
       const t = this.get<Task>("task", target.taskId);
+      const step = currentStep(m);
+      if (step) {
+        step.status = "queued";
+        delete step.error;
+      }
       this.put("task", t.id, { ...t, status: "queued" });
       this.setMission(m, "queued", { intent: "requested", outcome: null });
       this.event(
@@ -476,10 +568,20 @@ export class Store {
   }
   revise(mid: string, instruction: string, target: DecisionTarget) {
     return this.atomic(() => {
-      const m = this.checkTarget(mid, target, ["review"]);
+      const m = this.checkTarget(mid, target, ["review", "blocked"]);
       this.settledHistory(mid);
-      this.addTask(mid, instruction, target.taskId);
-      this.setMission(m, "queued", { intent: "requested" });
+      if (!instruction.trim() || currentStep(m)?.status === "running") throw new TargetConflict();
+      if (m.flow) {
+        if (!m.flow.result) throw new TargetConflict();
+        this.event("workflow.returned", JSON.stringify({ step: currentStep(m)?.id, result: m.flow.result,
+          approval: m.flow.approval, operationId: m.flow.operationId, target, instruction }), mid, target.executionId);
+        m.flow = { ...defineWorkflow(m.flow.steps, !!m.development), result: m.flow.result };
+        advance(this, m, instruction);
+      } else {
+        if (target.status !== "review") throw new TargetConflict();
+        this.addTask(mid, instruction, target.taskId);
+        this.setMission(m, "queued", { intent: "requested" });
+      }
       this.event(
         "mission.revision_requested",
         JSON.stringify({ target, instruction }),
@@ -501,6 +603,14 @@ export class Store {
         outcome === "cancelled" ? ["queued", "blocked", "review"] : ["review"],
       );
       const turns = this.settledHistory(mid);
+      if (m.flow) {
+        if (currentStep(m)?.status === "running") throw new TargetConflict();
+        if (outcome !== "cancelled") checkCompletion(this, m);
+        else {
+          const step = currentStep(m);
+          if (step) step.status = "cancelled";
+        }
+      }
       if (m.status === "queued") {
         const t = this.get<Task>("task", target.taskId);
         this.put("task", t.id, { ...t, status: "cancelled" });
